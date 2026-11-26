@@ -56,7 +56,8 @@ test('catalog exposes exactly the ten client work-mode entries',()=>{
   const rows=doubaoModels();
   assert.equal(rows.length,10);
   assert.deepEqual(rows.map(r=>r.id),['auto','doubao-2.1-lite','doubao-2.1-pro','deepseek-v4.1-flash','kimi-k3.1-pro','kimi-k3.1-pro-highspeed','kimi-k3','glm-5.3','glm-5.3-flash','deepseek-v4-pro']);
-  for(const r of rows){assert.equal(r.callable,true);assert.deepEqual(r.reasoning.supportedEfforts,['low','medium','high']);assert.equal(r.reasoning.control,'effort');}
+  // The client now sends five wire values; EFFORTS maps low..max to '3'..'7'.
+  for(const r of rows){assert.equal(r.callable,true);assert.deepEqual(r.reasoning.supportedEfforts,['low','medium','high','xhigh','max']);assert.equal(r.reasoning.control,'effort');}
   // 桥实测：9 个模型能被提示词约定驱动出 tool_calls，GLM 5.3 Flash 拒绝，故单独不声明 tools。
   assert.deepEqual(rows.filter(r=>r.tools===true).map(r=>r.id),['auto','doubao-2.1-lite','doubao-2.1-pro','deepseek-v4.1-flash','kimi-k3.1-pro','kimi-k3.1-pro-highspeed','kimi-k3','glm-5.3','deepseek-v4-pro']);
   assert.equal(rows.find(r=>r.id==='glm-5.3-flash').tools,false);
@@ -139,8 +140,11 @@ test('effort maps to the three wire values the client actually sends',async()=>{
 });
 
 test('unoffered effort tiers are refused instead of silently downgraded',async()=>{
-  for(const bad of['minimal','xhigh','none','max']){
-    await assert.rejects(capture({model:'glm-5.3',messages:[],reasoning_effort:bad}),e=>e.code==='reasoning_effort_not_supported'&&e.status===400);
+  // xhigh and max are offered (EFFORTS '6' and '7'), so only tiers outside the
+  // mapped set must be refused. A non-empty message keeps the effort check as
+  // the first thing the request path can fail on.
+  for(const bad of['minimal','none','ultra']){
+    await assert.rejects(capture({model:'glm-5.3',messages:[{role:'user',content:'x'}],reasoning_effort:bad}),e=>e.code==='reasoning_effort_not_supported'&&e.status===400);
   }
 });
 
