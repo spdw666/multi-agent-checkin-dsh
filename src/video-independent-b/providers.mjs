@@ -28,7 +28,29 @@ export function hailuoRequest({path,method='GET',body,query={},now,token,deviceC
  return {url:origin+target,method,headers:{'Content-Type':'application/json',token,yy:md5(encodeURIComponent(target)+'_'+data+md5(String(t))+'ooui')},body:method==='GET'?undefined:data};
 }
 export function decodeXyq(body){if(body?.ret!=='0'||typeof body.response!=='string')fail('upstream_business_or_schema_error');let d;try{d=JSON.parse(body.response);}catch{fail('upstream_schema_error');}if(!d||typeof d!=='object')fail('upstream_schema_error');return d;}
-function business(body,kind){if(kind==='hailuo'){if(body?.statusInfo?.code!==0||!body.data||typeof body.data!=='object')fail('upstream_business_or_schema_error');return body.data;}if(body?.code!==0||!body.data||typeof body.data!=='object')fail('upstream_business_or_schema_error');return body.data;}
+function business(body,kind){
+ if(kind==='hailuo'){
+  const st=body?.statusInfo?.code;
+  // 2026-11-26 实测：hailuo 登录失效走 statusInfo.code 非 0。区分“会话没了”和“结构变了”，
+  // 否则卡片只会显示一句 schema 错误，用户不知道该重新登录。
+  if(st!==0){
+   if(st===1003||st===1||st===401||st===-100||st===1001)fail('video_session_expired');
+   fail('upstream_business_or_schema_error');
+  }
+  if(!body.data||typeof body.data!=='object')fail('upstream_schema_error');
+  return body.data;
+ }
+ // 2026-11-26 实测：liblib /api/www/member/account 与 getUserInfo 在会话失效时回
+ // {"code":401,"msg":"No login"} / {"code":500,"msg":"Service exception"}（0 以外的登录类码）。
+ // 一律归成 schema 错误会让「该重新登录」永远显示成「上游返回结构待核验」。
+ const c=body?.code;
+ if(c!==0){
+  if(c===401||c===403||c===1001||c===1002||c===500)fail('video_session_expired');
+  fail('upstream_business_or_schema_error');
+ }
+ if(!body.data||typeof body.data!=='object')fail('upstream_schema_error');
+ return body.data;
+}
 
 // The official Art header reads attr.usablePower, with totalPower-usedPower
 // as its legacy fallback. LibTV and model-card balances are independent buckets.

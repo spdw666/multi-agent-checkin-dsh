@@ -1,5 +1,6 @@
 import {readFile,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {Buffer} from 'node:buffer';
 import {AppError,dayIn} from './util.mjs';
 import {readVideoSessionVault,writeVideoSessionVault,validateVideoSessionImport} from './video-session-vault.mjs';
 import {createIndependentDailyProvider,cookieHeaderFor} from './video-independent-a/independent-daily-provider.mjs';
@@ -17,6 +18,27 @@ const failure=(code,beforeSubmission=true,status=502)=>Object.assign(new AppErro
 const finite=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 const text=v=>typeof v==='string'&&v.length>0&&v.length<=256&&!/[\x00-\x1f\x7f]/.test(v);
 const frozen=v=>{if(v&&typeof v==='object'){for(const x of Object.values(v))frozen(x);Object.freeze(v);}return v;};
+// 2026-11-26 实测（hailuo）：vault 的 expiresAtMs 记的是**浏览器 cookie 的 expirationDate**，
+// 与 accessToken 自身的 JWT exp 相差可达十天（cookie 11-26 到期、JWT 12-06 才到期）。
+// 拿 cookie 期限判「会话没了」会把一个上游仍认 200 的 token 判死。这里优先读 JWT exp。
+const jwtExpiryMs=token=>{
+ if(typeof token!=='string')return null;
+ const parts=token.split('.');
+ if(parts.length!==3)return null;
+ try{
+  const payload=JSON.parse(Buffer.from(parts[1],'base64url').toString('utf8'));
+  const exp=Number(payload?.exp);
+  return Number.isFinite(exp)&&exp>0?exp*1000:null;
+ }catch{return null;}
+};
+const sessionToken=s=>s?.accessToken??s?.cookies?.find(c=>c&&typeof c.value==='string'&&c.value.split('.').length===3)?.value??null;
+// 只有「JWT 自己明确了 exp 且已过」或「没有任何可判定的 exp 且 cookie 期限也过了」才算过期。
+const sessionExpired=(s,at)=>{
+ const exp=jwtExpiryMs(sessionToken(s));
+ if(exp!==null)return exp<=at;
+ if(s?.expiresAtMs!==undefined&&Number.isFinite(s.expiresAtMs))return s.expiresAtMs<=at;
+ return false;
+};
 const receiptKey=(kind,origin,principal,day)=>[kind,origin,principal,day].join('\0');
 const nextWindow=date=>new Date(Date.parse(dayIn(date,'Asia/Shanghai')+'T00:00:00+08:00')+86400000).toISOString();
 const checkTask=task=>{if(task!=='daily-checkin')throw failure('video_daily_task_invalid',true,400);};
@@ -50,7 +72,9 @@ export function createGatewayVideoProvider(kind,{readVault=readVideoSessionVault
   }
   if(!coherent)throw failure('video_session_source_changed',true,409);
   if(session.source!=='windows-current-user-dpapi'||session.platform!==kind||!text(session.principal)||session.principalHash!==sha(kind+'\0'+session.principal)||!origins[kind].includes(session.origin))throw failure('video_vault_source_or_subject_invalid',true,401);
-  if(session.expiresAtMs!==undefined&&(!Number.isFinite(session.expiresAtMs)||session.expiresAtMs<=now().getTime()))throw failure('video_session_expired',true,401);
+  // expiresAtMs 是格式校验；有效性按 JWT exp / 上游判定，不看 cookie 期限。
+  if(session.expiresAtMs!==undefined&&!Number.isFinite(session.expiresAtMs))throw failure('video_session_expired',true,401);
+  if(sessionExpired(session,now().getTime()))throw failure('video_session_expired',true,401);
   frozen(session);certified.set(session,{kind,file,hash:before,origin:session.origin,principal:session.principal,principalHash:session.principalHash,currentSession:session,writeFlight:null,revoked:false});
   return {accessToken:'dpapi-session:'+session.principalHash,principal:session.principal,principalHash:session.principalHash,expiresAtMs:session.expiresAtMs,filePath:file,source:'windows-current-user-dpapi',videoSession:session};
  }
@@ -58,7 +82,8 @@ export function createGatewayVideoProvider(kind,{readVault=readVideoSessionVault
   const capability=c?.videoSession,cert=certified.get(capability),isA=['jimeng','kling'].includes(kind);
   const unchanged=async()=>{try{return await fileHash(cert.file)===cert.hash;}catch{return false;}};
   if(!cert||cert.kind!==kind||c.source!=='windows-current-user-dpapi'||c.filePath!==cert.file||c.principal!==cert.principal||c.principalHash!==cert.principalHash||capability.origin!==cert.origin||!await unchanged())throw failure('video_session_source_changed',true,409);
-  const live=()=>{if(cert.revoked||cert.currentSession.expiresAtMs!==undefined&&cert.currentSession.expiresAtMs<=now().getTime())throw failure('video_session_expired',true,401);return cert.currentSession;};
+  // revoked（上游明确登出/被 tombstone）仍是硬条件；时间维度只看 JWT exp。
+  const live=()=>{if(cert.revoked||sessionExpired(cert.currentSession,now().getTime()))throw failure('video_session_expired',true,401);return cert.currentSession;};
   live();
   const cleanOf=next=>{
    if(next.platform!==kind||next.origin!==cert.origin||(typeof next.principal==='string'?next.principal:next.principal?.id)!==cert.principal)throw failure('video_official_principal_changed',true,409);
@@ -179,7 +204,16 @@ export function createGatewayVideoProvider(kind,{readVault=readVideoSessionVault
   const s=isA?new Proxy({}, {get:(_target,key)=>live()[key]}):live();
   const provider=isA?makeA(kind,{fetchImpl:rotatingFetch,...(signer?{signer}:{}),now}):makeB(s,{transport:rotatingTransport,now:()=>now().getTime(),saveCredential,onSetCookies});
   const identity=async()=>{
-   let i;try{i=assertIdentity(isA?await provider.verifyIdentity(s):await provider.verifyIdentity());}catch(e){if(cert.revoked)throw failure('video_session_expired',true,401);throw e;}
+   let i;try{i=assertIdentity(isA?await provider.verifyIdentity(s):await provider.verifyIdentity());}catch(e){
+    if(cert.revoked)throw failure('video_session_expired',true,401);
+    // B 侧抛的是 ProviderError（只有 code、没有 status）。登录失效必须变成带 401 的 AppError，
+    // 否则卡片拿到的是裸字符串码，前端无法判定成「该重新登录」。
+    if(e&&typeof e==='object'&&e.name!=='AppError'&&typeof e.code==='string'){
+     if(e.code==='video_session_expired')throw failure('video_session_expired',true,401);
+     if(e.code==='upstream_business_or_schema_error'||e.code==='upstream_schema_error')throw failure(e.code,false,502);
+    }
+    throw e;
+   }
    if(!await unchanged())throw failure('video_session_source_changed',true,409);
    return i;
   };
@@ -231,7 +265,15 @@ export function createGatewayVideoProvider(kind,{readVault=readVideoSessionVault
   }catch(e){if(mayHaveSubmitted)e.beforeSubmission=false;if(e.beforeSubmission===true)attempts.delete(key);else e.beforeSubmission=false;throw e;}
  }
  return Object.freeze({supportsCheckin:true,descriptor:{id:kind,checkinSupported:true,claimOnly:true,inference:false},resolve,models:async()=>[],status,claim,// status() 自己会做身份核对，这里不再重复请求：一次 health 已经是串行的 5 次上游调用。
- async health(c){const x=await context(c);let h;if(['jimeng','kling'].includes(kind))h=await x.provider.health(x.s);else{const r=await x.provider.status();let value=null;if(kind==='xiaoyunque'){const values=Object.values(r.credit??{});if(values.length&&values.every(finite))value=values.reduce((a,b)=>a+b,0);}else if(kind==='hailuo'&&finite(r.totalCredit))value=r.totalCredit;
+ async health(c){const x=await context(c);let h;if(['jimeng','kling'].includes(kind))h=await x.provider.health(x.s);else{let r;try{r=await x.provider.status();}catch(e){
+     // B 侧抛 ProviderError（只有 code）。登录失效要变成带 401 的 AppError，
+     // 其余业务/schema 码统一成 502，避免卡片拿到裸字符串码无法分类。
+     if(e&&typeof e==='object'&&e.name!=='AppError'&&typeof e.code==='string'){
+      if(e.code==='video_session_expired')throw failure('video_session_expired',true,401);
+      throw failure(e.code,false,502);
+     }
+     throw e;
+    }let value=null;if(kind==='xiaoyunque'){const values=Object.values(r.credit??{});if(values.length&&values.every(finite))value=values.reduce((a,b)=>a+b,0);}else if(kind==='hailuo'&&finite(r.totalCredit))value=r.totalCredit;
     let balance={value,unit:'积分'};
     if(kind==='liblib'){
      if(r.balanceKnown===true){if(!r.balance||!finite(r.balance.value))throw new AppError('Liblib 官网余额返回格式待核验',502,'video_balance_schema_error');balance={...r.balance,value:r.balance.value,unit:'积分'};}

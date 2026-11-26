@@ -37,7 +37,7 @@ const DAILY_RECONCILIATION_SOURCES={
 // （dispatchCount:1，序列化 1669225 字节、97 条消息、497 个工具、带图）。
 // 声明值偏保守，这里按实测下限抬高，只抬有真凭据的模型：
 // 无证据的模型保持上游声明，避免误导调用方发出超窗请求后被上游 400。
-const TRAE_MEASURED_CONTEXT_FLOORS=Object.freeze({'deepseek-v4.1-flash':400000});
+const TRAE_MEASURED_CONTEXT_FLOORS=Object.freeze({'deepseek-v4.1-flash':1000000});
 
 export class Platforms {
   constructor(config,credentials){this.config=config;this.credentials=credentials;this.wb=new WorkBuddyUpstreamClient();this.quotaCache=new Map();this.catalogs=new Map();this.catalogFlights=new Map();this.trae=new Map();}

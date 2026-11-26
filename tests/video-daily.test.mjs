@@ -140,3 +140,10 @@ test('account enrollment is preview-first, idempotent, and never adds upstreams/
 test('PixVerse malformed or unknown business acknowledgement remains uncertain, never retryable error',async()=>{
  const {createVideoDailyProvider}=need();const {ClaimService}=await load('claims.mjs');for(const response of [{},{ErrCode:12345,Resp:{}}]){let posts=0;const p=createVideoDailyProvider('pixverse',{fetchImpl:async(url)=>{if(url.endsWith('/reward/claim')){posts++;return json(response);}return json({ErrCode:0,Resp:tasks(2)});}}),f=fixture('pixverse',p);const result=await new ClaimService(f.config,f.credentials,f.platforms,f.ledger).run('video');assert.equal(result.status,'uncertain');assert.equal(posts,1);}
 });
+test('Vidu slow credits endpoint: one read per health and a typed transport timeout',async()=>{
+ const {createVideoDailyProvider}=need();const seen=[];
+ const fast=createVideoDailyProvider('vidu',{fetchImpl:async url=>{seen.push(url);return json({credits:20,credits_free:20,credits_subscribed:0,credits_expire_today:0});}});
+ const h=await fast.health(c);assert.equal(h.balance.value,20);assert.equal(seen.filter(u=>u.endsWith('/credit/v1/credits/me')).length,1);
+ const slow=createVideoDailyProvider('vidu',{fetchImpl:async()=>{const e=new Error('The operation was aborted due to timeout');e.name='TimeoutError';throw e;}});
+ await assert.rejects(()=>slow.status(c),e=>e.code==='video_daily_transport_unknown'&&e.status===502&&e.transient===true&&!e.message.includes('aborted'));
+});

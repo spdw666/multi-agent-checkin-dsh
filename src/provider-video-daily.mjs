@@ -57,12 +57,27 @@ export async function videoDailyJson(kind,path,credential,{method='GET',body,fet
     if(credential.authToken)headers.Authorization=`Token ${credential.authToken}`;
   }else{headers.Token=credential.authToken??credential.accessToken;headers['Workspace-Id']='0';}
   if(body!==undefined)headers['Content-Type']='application/json';
-  const response=await fetchImpl(origins[kind]+path,{method,headers,redirect:'error',signal:signal??AbortSignal.timeout(15000),...(body===undefined?{}:{body:JSON.stringify(body)})});
+  let response;
+  try{
+    response=await fetchImpl(origins[kind]+path,{method,headers,redirect:'error',signal:signal??AbortSignal.timeout(kind==='vidu'?30000:15000),...(body===undefined?{}:{body:JSON.stringify(body)})});
+  }catch(e){
+    if(e instanceof AppError)throw e;
+    // Vidu's /credit/v1/credits/me is measured at 12-20s+; a bare 15s AbortSignal
+    // surfaced as the raw English undici "The operation was aborted due to timeout".
+    throw failure('视频平台官方接口响应超时或连接失败，请稍后重新核验','video_daily_transport_unknown',502,{transient:true,transportCode:typeof e?.code==='string'?e.code:null});
+  }
   if(!response.ok){await response.body?.cancel();const auth=response.status===401||response.status===403;throw failure(auth?'视频平台会话待重新登录':`视频平台官方接口 HTTP ${response.status}`,auth?'video_daily_login_required':'video_daily_http_error',auth?401:response.status>=400?response.status:502,{...(auth||response.status===429?{beforeSubmission:true}:{}),...(auth?{loginRequired:true}:{})});}
   const data=await boundedJson(response);
   if(kind==='pixverse'){
     if(!data||!Number.isSafeInteger(data.ErrCode))throw invalid();
-    if(data.ErrCode!==0)throw failure('PixVerse 官方任务返回业务拒绝','video_daily_business_rejected');
+    if(data.ErrCode!==0){
+      // 2026-11-26 实测：ErrCode=10003 / ErrMsg="user is not login" 是**登录失效**，不是业务拒绝。
+      // 归成 502 business_rejected 会让卡片停在「待检查」，用户看不到"该重新登录"这个唯一正确动作。
+      // 10002 = "Token is expired"、10003 = "user is not login"：两者都是**会话没了**，不是业务拒绝。
+      // （2026-11-26 实测：带 Token 头打 task/list 与 user/credits 都回 10002。）
+      if(data.ErrCode===10002||data.ErrCode===10003)throw failure('PixVerse 会话已过期，请在浏览器重新登录该站后重新导入会话','video_daily_session_expired',401,{loginRequired:true,beforeSubmission:true,upstreamCode:data.ErrCode,upstreamMessage:typeof data.ErrMsg==='string'?data.ErrMsg.slice(0,120):null});
+      throw failure('PixVerse 官方任务返回业务拒绝','video_daily_business_rejected',502,{upstreamCode:data.ErrCode,upstreamMessage:typeof data.ErrMsg==='string'?data.ErrMsg.slice(0,120):null});
+    }
     if(!Object.hasOwn(data,'Resp'))throw invalid();return data.Resp;
   }
   if(!data||typeof data!=='object'||Array.isArray(data))throw invalid();return data;
@@ -106,7 +121,7 @@ export function createVideoDailyProvider(kind,{fetchImpl=globalThis.fetch,now=()
     if(values.some(v=>v===null))throw invalid();
     return {value:values.reduce((a,b)=>a+b,0),unit:'积分',parts:values.map((value,i)=>({name:['每日积分','订阅积分','充值积分'][i],value})),note:'每日奖励依账号资格及官方任务列表；不固定承诺30/60积分，不接视频反代'};
   };
-  const status=async(c,task='daily-checkin')=>{
+  const status=async(c,task='daily-checkin',{skipBalance=false}={})=>{
     if(task!=='daily-checkin')throw failure('视频平台只处理每日登录领取','video_daily_task_invalid',400,{beforeSubmission:true});
     if(kind==='pixverse'){
       const date=now(),nextClaimAt=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()+1)).toISOString();
@@ -120,7 +135,10 @@ export function createVideoDailyProvider(kind,{fetchImpl=globalThis.fetch,now=()
       }
       return {...state,nextClaimAt};
     }
-    await balance(c);const date=now(),nextClaimAt=new Date(Date.parse(dayIn(date,'Asia/Shanghai')+'T00:00:00+08:00')+86400000).toISOString();return {known:true,active:true,claimed:null,nextClaimAt,reason:'daily_login_grant_endpoint_available',details:{confirmation:'official_daily_response_required'}};
+    // health already reads the wallet; a second concurrent /credits/me read
+    // doubled upstream load on the slowest Vidu endpoint. Standalone status()
+    // keeps the read so it still proves the credential.
+    if(!skipBalance)await balance(c);const date=now(),nextClaimAt=new Date(Date.parse(dayIn(date,'Asia/Shanghai')+'T00:00:00+08:00')+86400000).toISOString();return {known:true,active:true,claimed:null,nextClaimAt,reason:'daily_login_grant_endpoint_available',details:{confirmation:'official_daily_response_required'}};
   };
   return Object.freeze({
     supportsCheckin:true,descriptor:{id:kind,checkinSupported:true,claimOnly:true,inference:false},
@@ -128,7 +146,7 @@ export function createVideoDailyProvider(kind,{fetchImpl=globalThis.fetch,now=()
     async health(c){
       // A task-schema change must not erase a separately verified wallet.
       // Auth, HTTP, transport and wallet errors retain their existing failures.
-      const taskStatus=status(c).catch(e=>{
+      const taskStatus=status(c,'daily-checkin',{skipBalance:kind==='vidu'}).catch(e=>{
         if(kind!=='pixverse'||!['video_daily_response_invalid','video_daily_task_ambiguous','video_daily_response_too_large'].includes(e.code))throw e;
         return {known:false,active:false,claimed:null,reason:'daily_login_task_schema_pending',details:{taskStatusErrorCode:e.code}};
       });

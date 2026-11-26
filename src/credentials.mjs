@@ -1,4 +1,4 @@
-import {desktopProvider,desktopProviderKinds} from './provider-registry.mjs';
+import {desktopProvider,desktopProviderKinds,videoDailyProviderKinds} from './provider-registry.mjs';
 import {resolveFreeCredential} from './free-providers.mjs';
 import {bigModelCredential} from './bigmodel.mjs';
 import {readFile, stat, access, open, unlink} from 'node:fs/promises';
@@ -96,7 +96,11 @@ export class CredentialManager {
       for(const value of [c?.accessToken,c?.apiKey,c?.token,c?.refreshToken,c?.accessKey,c?.secretKey,c?.securityToken])if(typeof value==='string'&&value)rememberSecret(value);
       if(!c||typeof c.accessToken!=='string'||!c.accessToken||!c.principal)throw new AppError('桌面账号登录态待就绪',401,'credential_missing');
       const binding=this.ledger.bind(account.id,account.platform,c.principal);if(!binding.ok)throw new AppError('桌面账号已切换，请重新绑定此账号',409,'principal_changed');
-      if(Number.isFinite(c.expiresAtMs)&&c.expiresAtMs<=Date.now())throw new AppError('桌面登录态已过期，请在原客户端续期',401,'credential_expired');
+      // 2026-11-26：视频类账号的 expiresAtMs 记的是**浏览器 cookie 的 expirationDate**，
+      // 与 accessToken 的 JWT exp 能差十天（hailuo：cookie 11-26 到期、JWT 12-06 才到期，
+      // 上游实测仍回 200 并返回真实 userInfo）。在这一层按 cookie 期限拦死，
+      // 会让一个仍有效的会话连 provider 都走不到。过期判定交给视频 provider（它读 JWT exp）。
+      if(!videoDailyProviderKinds.has(account.platform)&&Number.isFinite(c.expiresAtMs)&&c.expiresAtMs<=Date.now())throw new AppError('桌面登录态已过期，请在原客户端续期',401,'credential_expired');
       return {...c,principalHash:binding.fingerprint};
     }
     const file=await resolveCredentialFile(account,this.config);const info=await stat(file).catch(e=>{if(account.platform==='nvidia')throw new AppError('NVIDIA API Key 待填入本机凭据文件',401,'nvidia_credential_missing');if(account.platform==='minimax')throw new AppError('MiniMax Code 登录态待导入本机凭据文件',401,'minimax_login_required');throw e});
