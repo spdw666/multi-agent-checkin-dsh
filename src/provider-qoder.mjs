@@ -187,7 +187,7 @@ function qoderQueueResponse(body,{url,credential,requestBody,signal,options}){
    pollReader=response.body?.getReader();if(!pollReader)throw fail('status_empty_body');let bytes=0,text='',decoder=new TextDecoder();
    for(;;){const part=await guard(pollReader.read(),pollSignal);check();if(part.done){text+=decoder.decode();break}bytes+=part.value.byteLength;if(bytes>65536)throw fail('status_body_limit');text+=decoder.decode(part.value,{stream:true});}
    let value;try{value=JSON.parse(text)}catch{throw fail('status_invalid_json')}const nodes=[{value,depth:0}];for(let visited=0;nodes.length&&visited<16;visited++){const node=nodes.shift(),value=node.value;if(!value||typeof value!=='object'||Array.isArray(value))continue;
-    if(typeof value.isQueued==='boolean'||typeof value.serviceAvailable==='boolean'){if(value.modelKey!==undefined&&!qoderQueueKey(value.modelKey)||value.queueType!==undefined&&!qoderQueueKey(value.queueType))throw fail('status_invalid_identity');return{...(typeof value.isQueued==='boolean'?{isQueued:value.isQueued}:{}),...(typeof value.serviceAvailable==='boolean'?{serviceAvailable:value.serviceAvailable}:{}),...(Number.isSafeInteger(value.retryAfterSeconds)&&value.retryAfterSeconds>=0&&value.retryAfterSeconds<=86400?{retryAfterSeconds:value.retryAfterSeconds}:{}),modelKey:value.modelKey??queue.modelKey,...(value.queueType??queue.queueType?{queueType:value.queueType??queue.queueType}:{})};}
+    if(typeof value.isQueued==='boolean'||typeof value.serviceAvailable==='boolean'){if(value.modelKey!==undefined&&!qoderQueueKey(value.modelKey)||value.queueType!==undefined&&!qoderQueueKey(value.queueType))throw fail('status_invalid_identity');return{...(typeof value.isQueued==='boolean'?{isQueued:value.isQueued}:{}),...(typeof value.serviceAvailable==='boolean'?{serviceAvailable:value.serviceAvailable}:{}),...(Number.isSafeInteger(value.retryAfterSeconds)&&value.retryAfterSeconds>=0&&value.retryAfterSeconds<=86400?{retryAfterSeconds:value.retryAfterSeconds}:{}),...(typeof value.subCode==='string'&&value.subCode?{subCode:value.subCode}:{}),modelKey:value.modelKey??queue.modelKey,...(value.queueType??queue.queueType?{queueType:value.queueType??queue.queueType}:{})};}
     if(node.depth<4)for(const key of ['data','result','message','body']){let child=value[key];try{if(typeof child==='string')child=JSON.parse(child)}catch{continue}if(child&&typeof child==='object'&&!Array.isArray(child))nodes.push({value:child,depth:node.depth+1});}
    }throw fail('status_invalid_shape');
   }finally{clearTimeout(timer);if(pollReader){void pollReader.cancel().catch(()=>{});try{pollReader.releaseLock()}catch{}}}
@@ -197,11 +197,23 @@ function qoderQueueResponse(body,{url,credential,requestBody,signal,options}){
   if(!Number.isFinite(deadline)||typeof options.beforeQueueReplay!=='function')return fail('admitted_deadline_or_fence_missing',error);
   const context=qoderQueueContexts.get(error),modelKey=context?.modelKey??(requestBody.model_config.key!=='auto'?qoderQueueKey(requestBody.model_config.key):undefined);if(context?.invalid||!modelKey)return fail('queue_model_key_unverified',error);
   state(true);let queue={...error.qoderQueue,...context,modelKey};
-  try{for(;;){check();const status=await poll(queue);check();if(status.isQueued===false){if(status.retryAfterSeconds>0)await wait(Math.min(30000,Math.max(500,status.retryAfterSeconds*1000)));state(false);const response=await fetchGuarded(url,{method:'POST',signal:activeSignal,proxyUrl:credential.proxyUrl,redirect:'error'},init=>{options.beforeQueueReplay();check();
+  try{for(;;){check();
+   // 未登记的 requestSetId 会拿到服务端默认占位响应（2026-11-17 实测：请求 p3 却回 p4、
+   // isQueued:false / serviceAvailable:true）。它不是准入通过，把它当成“还没入队”继续等，
+   // 否则会把唯一一次重放机会浪费在这个假就绪上，重放后必然再吃同一个 403。
+   const unregistered=status=>status.queueType!==undefined&&queue.queueType!==undefined&&status.queueType!==queue.queueType;
+   const status=await poll(queue);check();
+   if(status.subCode==='RESOURCE_LIMIT'){
+    // 上游按 request_set_id 记录的真实队列记录：账号在该队列没有准入额度。
+    // 这一步 waited 也不会解除（两区实测 6 轮 × 30s 恒为同一响应），直接失败比拖到路由超时更有用。
+    const limited=new AppError(`Qoder 上游队列拒绝：账号在 ${status.queueType??queue.queueType} 队列无可用资源（RESOURCE_LIMIT），与网关无关`,502,'qoder_resource_limit');
+    limited.retryable=false;limited.qoderQueue=status;limited.qoderQueueTelemetry=stats;throw limited;
+   }
+   if(status.isQueued===false&&!unregistered(status)){if(status.retryAfterSeconds>0)await wait(Math.min(30000,Math.max(500,status.retryAfterSeconds*1000)));state(false);const response=await fetchGuarded(url,{method:'POST',signal:activeSignal,proxyUrl:credential.proxyUrl,redirect:'error'},init=>{options.beforeQueueReplay();check();
    // Current worker queue-ready path calls pho(chatAsk) before opening a new
    // BYi/nYi request: only these attempt IDs change; set/session and is_retry
    // stay intact. Re-prepare the signature instead of replaying a duplicate ID.
-   const requestId=randomUUID(),body={...requestBody,request_id:requestId,chat_record_id:requestId},fresh=signQoder(url,JSON.stringify(body),credential,{model:body.model_config.key});Object.assign(init,fresh,{headers:{...fresh.headers,Accept:'text/event-stream'}});stats.inferencePosts++;stats.replayPosts++;});check();if(!response.ok){void response.body?.cancel().catch(()=>{});throw fail('replay_http_'+response.status)}if(!response.body)throw fail('replay_empty_body');reader=unwrapQoderSSE(response.body).getReader();return null;}if(status.isQueued!==true&&status.serviceAvailable!==false)throw fail('status_invalid_state');queue=status;const seconds=queue.retryAfterSeconds??30;await wait(Math.min(30000,Math.max(500,seconds*1000)));}}
+   const requestId=randomUUID(),body={...requestBody,request_id:requestId,chat_record_id:requestId},fresh=signQoder(url,JSON.stringify(body),credential,{model:body.model_config.key});Object.assign(init,fresh,{headers:{...fresh.headers,Accept:'text/event-stream'}});stats.inferencePosts++;stats.replayPosts++;});check();if(!response.ok){void response.body?.cancel().catch(()=>{});throw fail('replay_http_'+response.status)}if(!response.body)throw fail('replay_empty_body');reader=unwrapQoderSSE(response.body).getReader();return null;}if(status.isQueued!==true&&status.serviceAvailable!==false)throw fail('status_invalid_state');if(!unregistered(status))queue=status;const seconds=status.retryAfterSeconds??queue.retryAfterSeconds??30;await wait(Math.min(30000,Math.max(500,seconds*1000)));}}
   catch(error){throw error?.code==='request_cancelled'||error?.code==='request_timeout'?error:fail('poll_or_replay_failed',error)}
   finally{if(waiting)state(false)}
  };

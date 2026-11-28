@@ -36,7 +36,7 @@ export function createGatewayAdapter({runtime,models,resolveAttachments}) {
     const buildModels=()=>rows.map(m=>({id:m.id,name:m.name,api:'openai-completions',provider:providerId,baseUrl:runtime.baseUrl+'/v1',headers:{'X-AI-Credit-Source':'dsh',...defaultHeaders(m)},input:m.capabilities.multimodal?['text','image']:['text'],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:m.contextWindow,maxTokens:m.maxTokens,...thinkingMetadata(m)}));
     const base=createProvider({id:providerId,name:'AI网关',auth:{apiKey:{name:'Private gateway shim',async resolve({credential}){return credential?.key?{auth:{apiKey:credential.key},source:'loopback'}:undefined}}},models:buildModels(),api:openAICompletionsApi()});
     const provider={...base,getModels:buildModels};
-    const profile={provider:providerId,displayName:'AI网关',...policy,retryPolicy:retryPolicy(),modelErrors:new Map(),defaultContextWindow:32768,maxRequestImageBytes:20971520,requestImagePixelBudget:4194304,requestImageMaxBytes:1048576,piProvider:provider};
+    const profile={provider:providerId,displayName:'AI网关',...policy,retryPolicy:retryPolicy(),modelErrors:new Map(),defaultContextWindow:32768,maxRequestImageBytes:20971520,requestImageBudgetCount:20,requestImagePixelBudget:4194304,requestImageMaxBytes:1048576,piProvider:provider};
     return profile;
   };
   let profiles=new Map([[providerId,buildProfile(current)]]);
