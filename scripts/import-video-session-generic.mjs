@@ -22,6 +22,14 @@ const ROOT = resolve(HERE, '..');
 // 每个站：vault 里认哪些 cookie、写进哪个 domain、origin 是什么。
 // 只列**认证相关**的 cookie；流量类（_abck/ak_bmsc/bm_sz/acw_tc）不需要也不该覆盖。
 const PLATFORMS = {
+  vidu: {
+    origin: 'https://www.vidu.cn',
+    domains: ['.service.vidu.cn', '.vidu.cn', 'www.vidu.cn'],
+    // 2026-11-28 实测：service.vidu.cn 的认证三件套，缺任一都 401。
+    // JWT 自带 exp（标准 JWT），所以 tokenCookie 指向它 —— 过期只认它自己的 exp。
+    auth: ['JWT', 'SSUID', 'Shunt'],
+    tokenCookie: 'JWT',
+  },
   pixverse: {
     origin: 'https://app.pixverse.ai',
     domains: ['.pixverse.ai', 'app.pixverse.ai'],
@@ -90,7 +98,9 @@ function pushPair(part, out) {
   if (i < 1) return;
   const name = part.slice(0, i).trim();
   const value = part.slice(i + 1).trim();
-  if (name && value) out.push({ name, value });
+  // 空值必须保留：vidu 的 Shunt 实测就是空串，缺了它上游照样 401。
+  // 只挡「没有名字」的噪声。
+  if (name) out.push({ name, value });
 }
 
 const jwtPayload = value => {
@@ -149,7 +159,10 @@ export async function importVideoSession({ platform, rawCookie, configFile }) {
     origin: spec.origin,
     cookies,
     identityEvidence: { kind: 'pending-direct-verification' },
-    ...(tokenPair ? { accessToken: tokenPair.value } : {}),
+    // 2026-11-28：vidu 的 JWT 只当 Cookie 用，**不能**写成 accessToken ——
+    // 写了会让 resolveVideoDailyCredential 认为「有独立令牌」，从而跳过 JWT exp 判定，
+    // 而且旧代码会把它拼成 `Authorization: Token <jwt>` 让上游直接 400 TokenInvalid。
+    ...(tokenPair && platform !== 'vidu' ? { accessToken: tokenPair.value } : {}),
     ...(expiresAtMs ? { expiresAtMs } : {}),
   };
 

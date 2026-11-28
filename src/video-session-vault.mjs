@@ -21,7 +21,10 @@ export const VIDEO_SESSION_RULES=Object.freeze({
 // kling 国际站实测（2026-11-12）：会话令牌已改为 klingcn.web.api_st + klingcn.web.api_ph，
 // 旧的 kuaishou.ai.portal_st 被上游作废（余额端点返回 401 token value error，identity 仍 200 属弱校验假阳性）。
 // 新的两个名字同样只由上游判死。
-export const VIDEO_SESSION_AUTH_COOKIES=Object.freeze(['liblibai_usertoken','usertoken','usertoken_online','webid','_token','sessionid','sessionid_ss','_ai_token','xmst','__msuuid__','userId','kuaishou.ai.portal_st','klingcn.web.api_st','klingcn.web.api_ph']);
+// vidu 实测（2026-11-28）：JWT / SSUID / Shunt 是 service.vidu.cn 的认证三件套，缺任一都 401；
+// 它们的浏览器 expirationDate 与 JWT 自己的 exp 不是一回事（前者是 cookie 寿命，后者才是令牌寿命）。
+// 这三个名字不进白名单的后果：header 被剔空 → 本地直接判死 → 上游一次都没被问过（正是 11-28 那次假报）。
+export const VIDEO_SESSION_AUTH_COOKIES=Object.freeze(['liblibai_usertoken','usertoken','usertoken_online','webid','_token','sessionid','sessionid_ss','_ai_token','xmst','__msuuid__','userId','kuaishou.ai.portal_st','klingcn.web.api_st','klingcn.web.api_ph','JWT','SSUID','Shunt']);
 // 浏览器删除 cookie 时把 expirationDate 写回 epoch 附近（Max-Age=0）。那是一次明确的登出，
 // 仍然权威。普通过期时间只说明浏览器不再发送它，令牌是否还有效只有上游能说了算。
 const TOMBSTONE_EPOCH_MS=1000;
@@ -169,7 +172,11 @@ export async function verifyVideoSessionIdentity(session,{fetchImpl=globalThis.f
     const url='https://service.vidu.cn/iam/v1/users/me';
     const cookie=videoSessionCookieHeader(session,url);
     if(!cookie&&!session.accessToken)throw fail('video_session_token_missing',401);
-    const data=await identityJson(url,{...(cookie?{Cookie:cookie}:{}),...(session.accessToken?{Authorization:`Token ${session.accessToken}`}:{})},fetchImpl);
+    // 2026-11-28 实测：service.vidu.cn 只认 Cookie。把 JWT 塞进 `Authorization: Token <jwt>`
+    // 会被上游判 `400 TokenInvalid: format should vda_<tokenid>_<32-letters>`；
+    // `Bearer <jwt>` 不报错但也不起作用。所以这里只发 Cookie，绝不再附加 Token 头。
+    // （原来无条件带 accessToken 作 Token 头，导致只要 vault 里有 accessToken 就必然失败。）
+    const data=await identityJson(url,cookie?{Cookie:cookie}:{},fetchImpl);
     id=data?.id;
   }else if(session.platform==='pixverse'){
     const data=await identityJson('https://app-api.pixverse.ai/creative_platform/getUserInfo',{Token:videoSessionAuthToken(session,'_ai_token'),'Workspace-Id':'0','X-Platform':'Web'},fetchImpl);

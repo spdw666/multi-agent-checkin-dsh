@@ -67,10 +67,30 @@ test('fixed official endpoint allowlist rejects unknown kinds/paths before fetch
 test('HTTP auth failure is typed login-required without copying raw response',async()=>{
  const {createVideoDailyProvider}=need();const p=createVideoDailyProvider('vidu',{fetchImpl:async()=>new Response('SAMPLE-SECRET',{status:401})});await assert.rejects(()=>p.status(c),e=>e.code==='video_daily_login_required'&&e.loginRequired===true&&!e.message.includes('SAMPLE-SECRET'));
 });
-test('a vault whose auth cookies all expired is reported as an expired session, never as missing configuration',async()=>{
- const {expiredVideoSessionCookies}=need();const now=Math.floor(Date.now()/1000);
- const r=expiredVideoSessionCookies({cookies:[{name:'JWT',expirationDate:now-3600},{name:'SSUID',expirationDate:now-7200},{name:'_clck',expirationDate:now+3600}]});
- assert.deepEqual(r.map(c=>c.name),['JWT','SSUID']);
+// 2026-11-28 重写：这条原来断言「JWT/SSUID 的浏览器 expirationDate 一过就算会话过期」，
+// 那正是 Vidu 假报过期的根因 —— 浏览器 cookie 寿命 ≠ 令牌寿命，与 vault 里的铁律冲突。
+// 新契约：① 认证类 cookie 的 tombstone（expirationDate≈epoch）= 明确登出，权威；
+//        ② 否则看 JWT 自己的 exp；③ 两者都没有 → 没有本地证据能判死，交给上游。
+test('an expired browser cookie is not token death: only tombstone or the JWT exp may declare a session over',async()=>{
+ const {expiredVideoSessionCookies}=need();const now=Math.floor(Date.now()/1000),DAY=86400;
+ const jwtOf=exp=>'eyJhbGciOiJIUzI1NiJ9.'+Buffer.from(JSON.stringify({exp,iat:exp-5*DAY,iss:'iam'})).toString('base64url')+'.SIG';
+ const ck=(name,value,expirationDate)=>({name,value,domain:'.service.vidu.cn',path:'/',secure:true,httpOnly:false,sameSite:'lax',expirationDate});
+
+ // ① 浏览器 cookie 已过期，但 JWT 自己还有 10 天 ⇒ 会话没到期（旧代码在这里误报）
+ assert.deepEqual(expiredVideoSessionCookies({cookies:[ck('JWT',jwtOf(now+10*DAY),now-3600),ck('SSUID','u',now-3600)]}).map(c=>c.name),[]);
+ // ② JWT 自己的 exp 已过 ⇒ 会话到期，且报告的是 JWT 的 exp 而不是 cookie 期限
+ const dead=expiredVideoSessionCookies({cookies:[ck('JWT',jwtOf(now-1*DAY),now+10*DAY)]});
+ assert.deepEqual(dead.map(c=>c.name),['JWT']);
+ assert.equal(dead[0].expiredBy,'jwt_exp');
+ assert.equal(new Date(dead[0].expirationDate*1000).toISOString().slice(0,10),new Date((now-1*DAY)*1000).toISOString().slice(0,10));
+ // ③ tombstone（浏览器删除认证 cookie）比旧 JWT 更权威
+ const tomb=expiredVideoSessionCookies({cookies:[ck('JWT',jwtOf(now+10*DAY),1)]});
+ assert.deepEqual(tomb.map(c=>c.name),['JWT']);
+ assert.equal(tomb[0].expiredBy,'cookie_expiry');
+ // ④ 非认证类 cookie 过期与登录态无关
+ assert.deepEqual(expiredVideoSessionCookies({cookies:[ck('_clck','x',now-3600),ck('ttwid','y',1)]}).map(c=>c.name),[]);
+ // ⑤ 没有可判定证据 ⇒ 交给上游，不本地判死
+ assert.deepEqual(expiredVideoSessionCookies({cookies:[ck('JWT','not-a-jwt',now-3600)]}).map(c=>c.name),[]);
  assert.equal(expiredVideoSessionCookies({cookies:[]}).length,0);
  assert.equal(expiredVideoSessionCookies({}).length,0);
  assert.equal(expiredVideoSessionCookies({cookies:[{name:'x'}]}).length,0);

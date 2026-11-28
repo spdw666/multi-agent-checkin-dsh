@@ -1,6 +1,6 @@
 import {readFile,stat} from 'node:fs/promises';
 import {AppError,rememberSecret,dayIn} from './util.mjs';
-import {readVideoSessionVault,videoSessionCookieHeader,videoSessionAuthToken,verifyVideoSessionIdentity} from './video-session-vault.mjs';
+import {readVideoSessionVault,videoSessionCookieHeader,videoSessionAuthToken,verifyVideoSessionIdentity,VIDEO_SESSION_AUTH_COOKIES,videoSessionCookieAlive} from './video-session-vault.mjs';
 
 // Current official web contracts, captured 2026-10-27. No generation APIs,
 // account creation, welcome bonuses, guessed daily amounts or arbitrary URLs.
@@ -13,7 +13,39 @@ const failure=(message,code,status=502,extra={})=>Object.assign(new AppError(mes
 const invalid=()=>failure('视频平台返回的积分/任务结构待核验','video_daily_response_invalid');
 // 会话缓存里存着 cookie、但全都过了浏览器期限而被剔除时，真实原因是「过期」而不是「没配」。
 // 混成一个 code 会让卡片永远停在「待登录 / 配置」，用户无法判断该做什么。
-export const expiredVideoSessionCookies=(session)=>{if(!Array.isArray(session?.cookies))return[];const now=Date.now();return session.cookies.filter(c=>Number.isFinite(c?.expirationDate)&&c.expirationDate*1000<=now).sort((a,b)=>b.expirationDate-a.expirationDate);};
+//
+// 2026-11-28 修正（Vidu 假报过期）：原来这里 filter「任何带 expirationDate 且已过期」的 cookie，
+// 于是把浏览器 cookie 寿命当成了令牌失效证据 —— 与 video-session-vault.mjs 里那条铁律冲突
+// （认证类 cookie 的死活只有上游能定）。现在只认两件事：
+//   ① 认证类 cookie 里的 JWT，看它自己的 exp（这是真正的令牌寿命）；
+//   ② 认证类 cookie 的 tombstone（expirationDate≈epoch，浏览器删除了它 = 明确登出）。
+// 非认证类 cookie（_clck/ttwid/acw_tc 之类风控项）过期与登录态无关，不再参与判定。
+const jwtExpiryMs=token=>{
+  if(typeof token!=='string')return null;
+  const parts=token.split('.');
+  if(parts.length!==3)return null;
+  try{
+    const exp=Number(JSON.parse(Buffer.from(parts[1],'base64url').toString('utf8'))?.exp);
+    return Number.isFinite(exp)&&exp>0?exp*1000:null;
+  }catch{return null;}
+};
+export const expiredVideoSessionCookies=(session)=>{
+  if(!Array.isArray(session?.cookies))return[];
+  const now=Date.now();
+  const auth=session.cookies.filter(c=>c&&VIDEO_SESSION_AUTH_COOKIES.includes(c.name));
+  // ① 先看 tombstone：浏览器删掉认证 cookie（expirationDate≈epoch）是一次明确的登出，
+  //    比「vault 里那份旧 JWT 还没到期」更权威 —— 旧值只是历史快照，不该被当成还活着。
+  const dead=auth.filter(c=>Number.isFinite(c?.expirationDate)&&!videoSessionCookieAlive(c));
+  if(dead.length)return dead.sort((a,b)=>b.expirationDate-a.expirationDate).map(c=>({...c,expiredBy:'cookie_expiry'}));
+  // ② 再看 JWT 自己的 exp：这是真正的令牌寿命；没过期就说明会话没到期，
+  //    浏览器 cookie 期限短于 JWT 是常态，不能拿它当失效证据。
+  for(const c of auth){
+    const exp=jwtExpiryMs(c.value);
+    if(exp!==null)return exp<=now?[{...c,expirationDate:exp/1000,expiredBy:'jwt_exp'}]:[];
+  }
+  // ③ 既没有 tombstone 也没有可解析的 JWT：没有本地证据能判死，交给上游。
+  return [];
+};
 function token(value){return typeof value==='string'&&value.trim()&&!/[\r\n]/.test(value)&&value.length<=32768?value.trim():null;}
 
 export async function resolveVideoDailyCredential(kind,account,config){
@@ -26,11 +58,16 @@ export async function resolveVideoDailyCredential(kind,account,config){
     const session=await readVideoSessionVault(config.path(file),{platform:kind});
     const cookie=kind==='vidu'?videoSessionCookieHeader(session,'https://service.vidu.cn/iam/v1/users/me'):undefined;
     const authToken=kind==='pixverse'?videoSessionAuthToken(session,'_ai_token'):session.accessToken;
-    if(!authToken&&!cookie){
+    // 过期判定先于「header 是否为空」：JWT 自己写明了 exp 且已过，就是确定结论，
+    // 不必再向上游发一次注定 401 的请求；tombstone（浏览器删了认证 cookie）同理。
+    if(!authToken){
       const expired=expiredVideoSessionCookies(session);
-      if(expired.length)throw failure(`视频平台会话已于 ${new Date(expired[0].expirationDate*1000).toISOString().slice(0,10)} 过期，请在浏览器重新登录该站后重新导入会话`,'video_daily_session_expired',401,{loginRequired:true,beforeSubmission:true,expiredAt:new Date(expired[0].expirationDate*1000).toISOString(),expiredCookies:expired.map(c=>c.name)});
-      throw failure('视频平台会话缺少有效认证字段','video_daily_login_required',401,{loginRequired:true,beforeSubmission:true});
+      if(expired.length){
+        const at=new Date(expired[0].expirationDate*1000).toISOString();
+        throw failure(`视频平台会话已于 ${at.slice(0,10)} 过期，请在浏览器重新登录该站后重新导入会话`,'video_daily_session_expired',401,{loginRequired:true,beforeSubmission:true,expiredAt:at,expiredBy:expired[0].expiredBy,expiredCookies:expired.map(c=>c.name)});
+      }
     }
+    if(!authToken&&!cookie)throw failure('视频平台会话缺少有效认证字段','video_daily_login_required',401,{loginRequired:true,beforeSubmission:true});
     return {accessToken:authToken??cookie,authToken,cookie,principal:session.principal,expiresAtMs:session.expiresAtMs,source:'windows-current-user-dpapi',filePath:config.path(file),videoSession:session};
   }
   const accessToken=token(raw.accessToken??raw.token),cookie=token(raw.cookie);
@@ -54,7 +91,9 @@ export async function videoDailyJson(kind,path,credential,{method='GET',body,fet
   if(kind==='vidu'){
     const cookie=credential.videoSession?videoSessionCookieHeader(credential.videoSession,origins[kind]+path):credential.cookie;
     if(cookie)headers.Cookie=cookie;
-    if(credential.authToken)headers.Authorization=`Token ${credential.authToken}`;
+    // 2026-11-28 实测：service.vidu.cn 只认 Cookie。附 `Authorization: Token <jwt>` 会被判
+    // `400 TokenInvalid: format should vda_<tokenid>_<32-letters>`；Bearer 不报错但无效。
+    // 这里刻意不发 Token 头 —— 只要发就必然失败。
   }else{headers.Token=credential.authToken??credential.accessToken;headers['Workspace-Id']='0';}
   if(body!==undefined)headers['Content-Type']='application/json';
   let response;
