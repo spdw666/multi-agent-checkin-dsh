@@ -56,9 +56,9 @@ const PLATFORMS = {
     tokenCookie: null,
   },
   kling: {
-    origin: 'https://klingai.kuaishou.com',
-    domains: ['.kuaishou.com', 'klingai.kuaishou.com'],
-    auth: ['userId', 'kuaishou.ai.portal_st', 'klingcn.web.api_st', 'klingcn.web.api_ph'],
+    origin: 'https://klingai.com',
+    domains: ['.klingai.com', 'klingai.com', '.kuaishou.com', 'klingai.kuaishou.com'],
+    auth: ['userId', 'klingcn.web.api_st', 'klingcn.web.api_ph', 'did', '__stripe_mid', 'kuaishou.ai.portal_st'],
     tokenCookie: null,
   },
   xiaoyunque: {
@@ -170,7 +170,10 @@ export async function importVideoSession({ platform, rawCookie, configFile }) {
   // 直接拿 principal=null 写会命中 video_session_principal_changed(409)。
   // vidu / pixverse 有官方 identity 端点；其余站没有，只能置 pending 由首次 health 补齐。
   let identity = null;
-  if (platform === 'vidu' || platform === 'pixverse') {
+  // kling 2026-11-29：它有不需要签名的 identity 端点（/api/user/profile_and_features），
+  // 可以像 vidu/pixverse 一样在写入前核验主体。不做这一步就只能写 pending，
+  // 而 pending 撞上既有 verified vault 的 principalHash 会 409 —— 重导永远失败。
+  if (platform === 'vidu' || platform === 'pixverse' || platform === 'kling') {
     identity = await verifyVideoSessionIdentity(session);
   }
 

@@ -68,6 +68,11 @@ export function parseBuddyRetryAfter(value,now=Date.now()){
   if(Number.isSafeInteger(seconds)&&seconds>=0&&seconds<=MAX_RETRY_SECONDS)return seconds;
 }
 
+// 导出给其他适配器复用：读一个「有界」的错误体（字节/时间/信号三重上限），
+// 解析不了就返回 undefined。任何情况下都不会让不可信响应流拖长拒绝路径。
+export async function readBoundedErrorJson(response,{signal,maxBytes,timeoutMs}={}){
+  return boundedErrorJson(response,{signal,maxBytes:boundedOption(maxBytes,MAX_ERROR_BYTES),timeoutMs:boundedOption(timeoutMs,MAX_ERROR_TIME_MS)});
+}
 async function boundedErrorJson(response,{signal,maxBytes,timeoutMs}){
   let reader,timer,stop,completed=false,size=0;const chunks=[];
   try{

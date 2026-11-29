@@ -68,7 +68,7 @@ export function validateVideoSessionImport(item){
 // unrelated host even when an imported parent-domain cookie would match it.
 const targets=Object.freeze({
   vidu:['service.vidu.cn'],pixverse:['app-api.pixverse.ai'],
-  jimeng:['jimeng.jianying.com'],kling:['klingai.kuaishou.com','api.klingai.com','app.klingai.com'],
+  jimeng:['jimeng.jianying.com'],kling:['klingai.com','klingai.kuaishou.com','api.klingai.com','app.klingai.com'],
   xiaoyunque:['xyq.jianying.com','commerce-api.jianying.com'],
   hailuo:['hailuoai.com','www.hailuoai.com','hailuoai.video','www.hailuoai.video'],
   liblib:['api2.liblib.art','www.liblib.art','www.liblib.tv']
@@ -178,6 +178,21 @@ export async function verifyVideoSessionIdentity(session,{fetchImpl=globalThis.f
     // （原来无条件带 accessToken 作 Token 头，导致只要 vault 里有 accessToken 就必然失败。）
     const data=await identityJson(url,cookie?{Cookie:cookie}:{},fetchImpl);
     id=data?.id;
+  }else if(session.platform==='kling'){
+    // 2026-11-29 实测：/api/user/profile_and_features 是 kling 唯一不需要原生签名的身份端点
+    // （balance/history/contract 都要 __NS_hxfalcon + caver）。它回 {data:{login,userProfile:{userId}}}。
+    // 没有这一支时，kling 的导入只能写 pending-direct-verification，而写 pending 会撞上
+    // 既有 verified vault 的 principalHash → 409 video_session_principal_changed，
+    // 于是「重导一次还是坏」。有了它，重导能直接核验主体并写成 verified。
+    const url='https://klingai.com/api/user/profile_and_features';
+    const cookie=videoSessionCookieHeader(session,url);
+    if(!cookie)throw fail('video_session_token_missing',401);
+    const envelope=await identityJson(url,{Cookie:cookie},fetchImpl);
+    // identityJson 返回整个信封（{status,result,message,data,...}），真正的字段在 .data 里。
+    const payload=envelope?.data;
+    // login 为 false 时 userProfile 为 null —— 那是明确的未登录，不是「结构未知」。
+    if(payload?.login!==true)throw fail('video_session_identity_invalid',401);
+    id=payload?.userProfile?.userId;
   }else if(session.platform==='pixverse'){
     const data=await identityJson('https://app-api.pixverse.ai/creative_platform/getUserInfo',{Token:videoSessionAuthToken(session,'_ai_token'),'Workspace-Id':'0','X-Platform':'Web'},fetchImpl);
     if(data?.ErrCode!==0||!object(data.Resp))throw fail('video_session_identity_invalid',502);

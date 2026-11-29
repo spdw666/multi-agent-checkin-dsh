@@ -10,6 +10,7 @@ import {AppError, redact, hash, rememberSecret, dayIn} from './util.mjs';
 import {stat, readFile, mkdir, open, writeFile, rename, unlink} from 'node:fs/promises';
 import {createDecipheriv, randomBytes} from 'node:crypto';
 import {dpapiUnprotect as defaultDpapi} from './windows-crypto.mjs';
+import {parseBuddyRetryAfter, readBoundedErrorJson} from './provider-rate-limit.mjs';
 
 export const RACCOON_ORIGIN = 'https://xiaohuanxiong.com';
 const PATH_PREFIX = '/api/web/';
@@ -241,6 +242,28 @@ export async function raccoonFetch(fetchImpl, url, {method = 'GET', headers = {}
   }
 }
 
+// 429 在小浣熊是账号级风控，不是普通业务错误：上游把「多久之后再来」放在
+// retry-after 头里（实测 10283 秒），把原因放在 body 的 error.code/message 里
+// （实测 200108「系统检测到当前账号存在异常调用，模型调用功能已暂时受限」）。
+// 旧实现直接 body.cancel() 把两者一起丢掉，relay 只能退化成 30 秒本地冷却，
+// 客户端以为「马上就好」继续重试 —— 每一次重试都在加重风控。
+// 这里把官方证据读出来往上贴；读不到才用 5 分钟本地兜底（不是 30 秒）。
+const RACCOON_RATE_LIMIT_LOCAL_SECONDS = 300;
+async function raccoonRateLimited(response, now = Date.now()) {
+  let seconds;
+  try { seconds = parseBuddyRetryAfter(response.headers?.get('retry-after'), now); } catch {}
+  const data = await readBoundedErrorJson(response);
+  const code = Number(data?.error?.code ?? data?.code);
+  const text = typeof data?.error?.message === 'string' ? data.error.message : undefined;
+  const error = new AppError('小浣熊账号被限流' + (text ? '：' + text : ''), 429, 'raccoon_rate_limited');
+  if (Number.isFinite(code)) error.upstreamCode = code;
+  error.rateLimitKind = 'long_window';
+  error.rateLimitRetryable = false;
+  if (seconds !== undefined) { error.retryAfterSeconds = seconds; error.retryAfterSource = 'official_header'; }
+  error.localRetrySeconds = RACCOON_RATE_LIMIT_LOCAL_SECONDS;
+  return error;
+}
+
 // ------------------------------------------------------------------ models
 
 /** Catalog from installed app metadata. Capacity comes from the REAL session binding when present. */
@@ -364,6 +387,7 @@ export async function raccoonChat(upstream,secret,input,signal,options={}) {
  const body={};for(const key of ['messages','tools','tool_choice','parallel_tool_calls','temperature','top_p','stop','response_format','reasoning_effort'])if(input[key]!==undefined)body[key]=input[key];
  body.model=model;body.max_tokens=desktopCompletionLimit(input,metadata.maxTokens??4096);body.stream=true;
  const response=await raccoonFetch(options.fetchImpl??globalThis.fetch,RACCOON_ORIGIN+'/api/web/llm/v2/chat/completions',{method:'POST',headers:raccoonBearerHeaders(secret),body:JSON.stringify(body),signal,timeoutMs:options.timeoutMs??300000});
+ if(response.status===429)throw await raccoonRateLimited(response);
  if(!response.ok){await response.body?.cancel().catch(()=>{});throw new AppError('小浣熊聊天接口 HTTP '+response.status,response.status,response.status===401?'raccoon_session_expired':'raccoon_chat_rejected');}
  return {response:await desktopSseResponse(response,{stream:input.stream===true,model,signal,prefix:'raccoon'}),model};
 }
@@ -399,6 +423,7 @@ export async function readRaccoonNativeAuth(file=defaultRaccoonAuthPath(),{readF
 function raccoonBearerHeaders(secret){rememberSecret(secret.accessToken);return {'authorization':'Bearer '+secret.accessToken,'content-type':'application/json','accept':'application/json'};}
 async function raccoonJson(secret,path,options={}){
  const response=await raccoonFetch(options.fetchImpl??globalThis.fetch,RACCOON_ORIGIN+path,{method:options.method??'GET',headers:{...raccoonBearerHeaders(secret),...options.headers},signal:options.signal,timeoutMs:options.timeoutMs??30000});
+ if(response.status===429)throw await raccoonRateLimited(response);
  if(!response.ok){await response.body?.cancel().catch(()=>{});throw new AppError('小浣熊官方接口 HTTP '+response.status,response.status,response.status===401?'raccoon_session_expired':'raccoon_upstream_error');}
  const reader=response.body?.getReader();if(!reader)throw new AppError('小浣熊空响应',502,'raccoon_empty_response');let bytes=0;const chunks=[];
  try{for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.length;if(bytes>JSON_LIMIT)throw new AppError('小浣熊响应过大',502,'raccoon_response_too_large');chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}

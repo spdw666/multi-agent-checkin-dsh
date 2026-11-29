@@ -235,3 +235,32 @@ test('daily login follows the native GET initialization, then needs a same-day e
 test('positive balance, old-day bill, default expiry or another reward is not a daily receipt',async()=>{const {raccoonDailyReceipt}=await import('../src/provider-raccoon.mjs');const now=Date.parse('2026-10-13T04:00:00Z');for(const row of [{biz_type:'daily_grant',points:300,grant_at:'2026-10-12T00:00:00+08:00',expire_at:'2026-10-18T23:59:59+08:00'},{biz_type:'daily_grant',points:300,grant_at:'2026-10-13T00:00:00+08:00',expire_at:'2026-10-13T23:59:59+08:00'},{biz_type:'reward_grant',points:3000,grant_at:'2026-10-13T00:00:00+08:00',expire_at:'2027-01-01T00:00:00Z'}])assert.equal(raccoonDailyReceipt({items:[row]},now).observed,false);await assert.rejects(raccoonClaim(nativeSecret,'daily-quota',{now,fetchImpl:async(url,i)=>jsonResponse({code:0,data:i.method==='POST'?{granted:true,popup:{points:3000}}:url.includes('/bills')?{items:[]}:{daily_points:900}})}),{code:'raccoon_daily_unconfirmed'});});
 
 test('health daily badge uses verified bill amount and date, not positive aggregate balance',async()=>{const now=Date.parse('2026-10-13T04:00:00Z');const h=await raccoonBearerHealth(nativeSecret,{now,fetchImpl:async url=>jsonResponse({code:0,data:url.includes('/balance')?{available_points:6897,daily_points:897}:url.includes('/bills')?{items:[{biz_type:'daily_grant',points:300,grant_at:'2026-10-13T00:00:00+08:00',expire_at:'2026-10-19T23:59:59+08:00'}]}:{categories:[]}})});assert.equal(h.balance.dailyQuotaObserved,true);assert.equal(h.balance.dailyCycleDate,'2026-10-13');assert.equal(h.balance.dailyQuota,300);assert.equal(h.balance.dailyQuotaObservedAt,new Date(now).toISOString());assert.equal(h.balance.dailyQuotaSource,'/api/web/points/v1/bills:daily_grant');});
+
+test('raccoon 429 surfaces the official retry-after and business code instead of a 30s guess',async()=>{
+ const realBody=JSON.stringify({error:{code:200108,message:'系统检测到当前账号存在异常调用，模型调用功能已暂时受限。请稍后重试；如仍未恢复，或你认为是误判，请点击左下角头像，选择「问题反馈」提交说明。',type:'rate_limit_error'}});
+ const limited=()=>new Response(realBody,{status:429,headers:{'content-type':'application/json','retry-after':'10283'}});
+ const fetchImpl=async url=>url.includes('model_catalog')?jsonResponse(catalog):limited();
+ await assert.rejects(raccoonChat({},nativeSecret,{model:'official-chat',messages:[{role:'user',content:'hi'}],stream:true},undefined,{fetchImpl}),e=>{
+  assert.equal(e.status,429);
+  assert.equal(e.code,'raccoon_rate_limited');
+  assert.equal(e.upstreamCode,200108);
+  assert.equal(e.rateLimitKind,'long_window');
+  assert.equal(e.rateLimitRetryable,false);
+  assert.equal(e.retryAfterSeconds,10283);
+  assert.equal(e.retryAfterSource,'official_header');
+  assert.ok(e.message.includes('异常调用'),'上游原因要带给调用方');
+  return true;
+ });
+});
+
+test('raccoon 429 without a retry-after header falls back to 5 minutes, never 30 seconds',async()=>{
+ const realBody=JSON.stringify({error:{code:200108,message:'系统检测到当前账号存在异常调用，模型调用功能已暂时受限。',type:'rate_limit_error'}});
+ const limited=()=>new Response(realBody,{status:429,headers:{'content-type':'application/json'}});
+ const fetchImpl=async url=>url.includes('model_catalog')?jsonResponse(catalog):limited();
+ await assert.rejects(raccoonChat({},nativeSecret,{model:'official-chat',messages:[{role:'user',content:'hi'}],stream:true},undefined,{fetchImpl}),e=>{
+  assert.equal(e.rateLimitKind,'long_window');
+  assert.equal(e.localRetrySeconds,300);
+  assert.equal(e.retryAfterSource,undefined,'没有官方时刻就不能伪造一个');
+  return true;
+ });
+});
