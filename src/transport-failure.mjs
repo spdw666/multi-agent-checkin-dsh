@@ -35,7 +35,7 @@ export function captureFetchTransportFailure(error,signal){
   if(['CERT_HAS_EXPIRED','ERR_TLS_CERT_ALTNAME_INVALID','UNABLE_TO_VERIFY_LEAF_SIGNATURE','DEPTH_ZERO_SELF_SIGNED_CERT','ERR_SSL_WRONG_VERSION_NUMBER','ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR'].includes(native))phase='tls_handshake';
   return {phase,code:native,timeoutOrigin};
 }
-export function fetchTransportErrorView(raw,signal){
+export function fetchTransportErrorView(raw,signal,label='WorkBuddy'){
   const supplied=transportFailureMetadata(raw);
   const inferred=captureFetchTransportFailure({code:supplied?.code});
   const prior=supplied?{phase:supplied.phase??inferred.phase,code:supplied.code,timeoutOrigin:supplied.timeoutOrigin??inferred.timeoutOrigin}:undefined;
@@ -45,7 +45,7 @@ export function fetchTransportErrorView(raw,signal){
   const timeout=requestDeadline||['UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','ETIMEDOUT'].includes(meta.code);
   const code=cancelled?'request_cancelled':requestDeadline?'request_timeout':timeout?'provider_timeout':'provider_network_error';
   const received=meta.phase==='response_body';
-  const message=cancelled?'WorkBuddy 请求已取消':requestDeadline?'WorkBuddy 请求总期限已到':received?(timeout?'WorkBuddy 响应流传输超时':'WorkBuddy 响应流传输中断'):timeout?'WorkBuddy 网络传输超时，尚未取得上游 HTTP 响应':'WorkBuddy 网络传输失败，尚未取得上游 HTTP 响应';
+  const L=String(label||'上游');const message=cancelled?L+' 请求已取消':requestDeadline?L+' 请求总期限已到':received?(timeout?L+' 响应流传输超时':L+' 响应流传输中断'):timeout?L+' 网络传输超时，尚未取得上游 HTTP 响应':L+' 网络传输失败，尚未取得上游 HTTP 响应';
   // A connection reset before the response exists is the only case where a
   // resend cannot duplicate text, cannot re-run a tool call and cannot re-bill a
   // generation the client already saw: nothing was ever handed to the caller.

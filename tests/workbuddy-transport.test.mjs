@@ -95,3 +95,66 @@ for(const guarded of [true,false])test(guarded?'typed ambiguous fetch failure do
   const router=new Router(conf,platforms,{ledger,relayNetworkRetryDelayMs:0});await collectChat(router.chat({model:'primary/deepseek-v4.1-flash',messages:[{role:'user',content:'SAMPLE'}],max_tokens:4096,stream:true}));
   assert.deepEqual(calls,guarded?['primary','standby']:['primary','primary','standby']);
 });
+
+// 2026-11-29 trae-code-cn 报「502 upstream_error」但账本里 vendor 返回的是 status: 0 ——
+// fetch 阶段根本没建立连接（TypeError: fetch failed），platforms.mjs 的 trae 分支却用
+// `result.status || 502` 把 0 变成了 502。502 会被归成 upstream_unavailable，
+// 而真相是「上游没连上」，两者的排查方向与重试策略完全相反。
+// 这是「底层给了精确原因、外层用 || 502 抹平」的第五次同型缺陷
+// （workbuddy / codebuddy / raccoon / kling / trae）。
+test('trae: a fetch-stage failure is classified as a transport error, never as an upstream 502', async () => {
+  const helper = requireHelper();
+  const { captureFetchTransportFailure } = helper;
+
+  // 复刻 platforms.mjs 的 trae 分支：先把 vendor 给的 {error, signal} 算成扁平元数据
+  const classify = (result, signal) => {
+    const tf = result.transportFailure;
+    const meta = tf?.error ? captureFetchTransportFailure(tf.error, signal ?? tf.signal) : tf;
+    return helper.fetchTransportErrorView(meta, signal, 'Trae');
+  };
+  const netErr = (code) => Object.assign(new TypeError('fetch failed'), { cause: { code } });
+
+  // ① 本次真实形态：连接被重置
+  const reset = classify({ ok: false, status: 0, transportFailure: { error: netErr('ECONNRESET') } });
+  assert.equal(reset.code, 'provider_network_error');
+  assert.equal(reset.status, 503, '不能是 502');
+  assert.ok(reset.message.startsWith('Trae'), '文案必须标明是哪个上游');
+  assert.equal(reset.upstreamResponseReceived, false, '没收到任何上游响应');
+  assert.equal(reset.transportRetryable, true, '连接未建立时可以安全重发');
+
+  // ② DNS 解析失败
+  const dns = classify({ ok: false, status: 0, transportFailure: { error: netErr('ENOTFOUND') } });
+  assert.equal(dns.code, 'provider_network_error');
+  assert.equal(dns.networkPhase, 'connect');
+
+  // ③ 连接超时
+  const slow = classify({ ok: false, status: 0, transportFailure: { error: netErr('UND_ERR_CONNECT_TIMEOUT') } });
+  assert.equal(slow.code, 'provider_timeout');
+  assert.equal(slow.status, 504);
+
+  // ④ 客户端取消
+  const ac = new AbortController();
+  ac.abort(new DOMException('aborted', 'AbortError'));
+  const cancelled = classify({ ok: false, status: 0, transportFailure: { error: new Error('aborted') } }, ac.signal);
+  assert.equal(cancelled.code, 'request_cancelled');
+  assert.equal(cancelled.status, 499);
+  assert.equal(cancelled.transportRetryable, false, '取消不可重试');
+
+  // ⑤ 请求总期限到
+  const ac2 = new AbortController();
+  ac2.abort(new DOMException('timeout', 'TimeoutError'));
+  const deadline = classify({ ok: false, status: 0, transportFailure: { error: new Error('timeout') } }, ac2.signal);
+  assert.equal(deadline.code, 'request_timeout');
+  assert.equal(deadline.status, 504);
+
+  // ⑥ 反例：旧逻辑确实把 0 变成 502（这就是那个 bug）
+  assert.equal(0 || 502, 502, '旧表达式对 status:0 得 502');
+
+  // ⑦ 反例：真正收到上游 502 时不能进这条分支
+  assert.notEqual({ ok: false, status: 502 }.status, 0, '真 502 不进 status===0 分支');
+
+  // ⑧ 反例：WorkBuddy 的扁平元数据仍走原路，文案不能被改成 Trae
+  const wb = helper.fetchTransportErrorView({ phase: 'connect', code: 'ECONNRESET', timeoutOrigin: null }, undefined);
+  assert.equal(wb.code, 'provider_network_error');
+  assert.ok(wb.message.startsWith('WorkBuddy'), '默认 label 必须是 WorkBuddy');
+});

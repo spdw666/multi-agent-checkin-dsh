@@ -1,4 +1,4 @@
-import {fetchTransportErrorView} from './transport-failure.mjs';
+import {fetchTransportErrorView,captureFetchTransportFailure} from './transport-failure.mjs';
 import {desktopProvider,desktopProviderKinds,providerCapabilities} from './provider-registry.mjs';
 import {freeProviderModels,freeProviderHealth,freeProviderChat} from './free-providers.mjs';
 import {nvidiaAuthState} from './nvidia-auth.mjs';
@@ -303,6 +303,7 @@ export class Platforms {
       const efforts=model?.reasoningEfforts;
       if(input.reasoning_effort!=null&&efforts){const effort=efforts[input.reasoning_effort]??(Object.values(efforts).includes(input.reasoning_effort)?input.reasoning_effort:null);if(!effort)throw new AppError('Unsupported reasoning effort for this Trae model',400,'reasoning_effort_not_supported');input.reasoning_effort=effort;}
       const result=await this.traeStack(u.accountId).bridge.chatStream(JSON.stringify(input),signal);
+      if(!result.ok&&result.status===0){const tf=result.transportFailure;const meta=tf?.error?captureFetchTransportFailure(tf.error,tf.signal??signal):tf;const v=fetchTransportErrorView(meta,signal,'Trae');throw Object.assign(new AppError(v.message,v.status,v.code),v);}
       if(!result.ok)throw new AppError(`Trae ${result.kind}: ${result.message}`,result.status||502,result.kind);
       return {response:result.response};
     }
