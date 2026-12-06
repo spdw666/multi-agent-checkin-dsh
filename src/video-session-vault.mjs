@@ -123,7 +123,17 @@ async function writeLockedVideoSessionVault(file,session,{principal=null,expecte
   if(expectedSourceHash!==undefined&&(prior===null?null:sha(prior))!==expectedSourceHash)throw fail('video_session_write_conflict',409);
   if(prior){
     const priorEnvelope=JSON.parse(prior.toString('utf8'));
-    if(priorEnvelope.principalHash&&(priorEnvelope.principalHash!==principalHash||priorEnvelope.origin!==clean.origin))throw fail('video_session_principal_changed',409);
+    // 2026-12-06：原来这一行把「换站」和「换主体」当成同一件事拦：
+    //   priorEnvelope.origin!==clean.origin → 409 video_session_principal_changed
+    // 但海螺的 hailuoai.com（国内站）与 hailuoai.video（国际站）是两套账号体系，
+    // 同一份 _token 在 .com 是 200、在 .video 是 401。用户主动换站时：
+    //   - principalHash 必然跟着变（两个站的 userID 是不同命名空间）
+    //   - origin 必然变
+    // 结果就是「换站后永远导不进去」，且报错文案说的是「主体变更」，指向完全错误的方向。
+    // 正确语义：**只有同一 origin 下的 principalHash 变化才是换主体**（那才需要 409 保护，
+    // 防止静默换号）。origin 变了就是换站，属于合法操作，放行并在 payload 里记下迁移痕迹。
+    const sameOrigin=priorEnvelope.origin===clean.origin;
+    if(priorEnvelope.principalHash&&sameOrigin&&priorEnvelope.principalHash!==principalHash)throw fail('video_session_principal_changed',409);
   }
   const payload={version:1,...clean,principal,importedAt:now().toISOString()};
   const plain=Buffer.from(JSON.stringify(payload));let encrypted;
@@ -193,6 +203,26 @@ export async function verifyVideoSessionIdentity(session,{fetchImpl=globalThis.f
     // login 为 false 时 userProfile 为 null —— 那是明确的未登录，不是「结构未知」。
     if(payload?.login!==true)throw fail('video_session_identity_invalid',401);
     id=payload?.userProfile?.userId;
+  }else if(session.platform==='hailuo'){
+    // 2026-12-06 实测：/v1/api/user/info 只要 _token（cookie 或同名头）就能拿到 userInfo.userID，
+    // 不需要 /v1/api/user/equity 那套签名头（yy）。
+    //   hailuoai.com（国内站）  → 200 {data:{userInfo:{userID:"<SAMPLE_USER_ID>",...}}}
+    //   hailuoai.video（国际站）→ 401（同一份 token，两站账号不通用）
+    // 没有这一支时，导入只能写 pending-direct-verification，而 pending 撞上既有 verified vault
+    // 的 principalHash / origin → 409，等于「换站或换号后永远导不进去」。
+    // 这与 kling 在 2026-11-29 踩的是同一个坑（见上一条注释）。
+    const origin=session.origin;
+    const url=origin+'/v1/api/user/info?device_platform=web&app_id=3001&version_code=22203&biz_id=0&unix='+Date.now()+'&lang='+(origin==='https://hailuoai.video'?'en':'zh-Hans');
+    const cookie=videoSessionCookieHeader(session,url);
+    const token=videoSessionAuthToken(session,'_token');
+    if(!cookie&&!token)throw fail('video_session_token_missing',401);
+    const headers={};
+    if(cookie)headers.Cookie=cookie;
+    if(token)headers.token=token;
+    const envelope=await identityJson(url,headers,fetchImpl);
+    // identityJson 返回整个信封；海螺的业务字段在 .data 里（不是顶层）。
+    // 登录失效时上游回 401（identityJson 已抛），所以这里只需取 userID。
+    id=envelope?.data?.userInfo?.userID;
   }else if(session.platform==='pixverse'){
     const data=await identityJson('https://app-api.pixverse.ai/creative_platform/getUserInfo',{Token:videoSessionAuthToken(session,'_ai_token'),'Workspace-Id':'0','X-Platform':'Web'},fetchImpl);
     if(data?.ErrCode!==0||!object(data.Resp))throw fail('video_session_identity_invalid',502);

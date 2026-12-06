@@ -44,8 +44,11 @@ const PLATFORMS = {
     tokenCookie: null,
   },
   hailuo: {
-    origin: 'https://hailuoai.video',
-    domains: ['.hailuoai.video', 'hailuoai.video'],
+    // 2026-12-06 实测：海螺国内站 hailuoai.com 与国际站 hailuoai.video 是两套账号，
+    // 同一份 _token 在 .com 返回 200、在 .video 返回 401。默认取国内站（老大实际在用的）。
+    // 要导国际站：--origin https://hailuoai.video
+    origin: 'https://hailuoai.com',
+    domains: ['.hailuoai.com', 'hailuoai.com', '.hailuoai.video', 'hailuoai.video'],
     auth: ['_token'],
     tokenCookie: '_token',
   },
@@ -69,10 +72,28 @@ const PLATFORMS = {
   },
 };
 
+// 把 DevTools 三种复制格式统一成「只含空格分隔、引号已归一」的文本：
+//   bash  : -H 'cookie: a=b'      （单引号）
+//   cmd   : -H ^"cookie: a=b^"    （^ 转义 + 双引号，Windows 默认格式）
+//   ps    : -H "cookie: a=b"      （双引号）
+// 不归一化时，cmd 格式的 ^" 会让下面的引号正则全部失配，表现为「解析出 0 个 cookie」。
+const normalizeCurlText = raw => String(raw ?? '')
+  .replace(/\^"/g, '"')            // cmd 的 ^" → "
+  .replace(/\^\r?\n/g, ' ')        // cmd 的续行符 ^ + 换行
+  .replace(/\\\r?\n/g, ' ')        // bash 的续行符 \ + 换行
+  .replace(/\r\n/g, '\n');
+
+// 预检（OPTIONS）请求永远不带 cookie —— 浏览器只发 CORS 头。
+// 复制到这种请求时，正则再准也拿不到 JWT，必须直接说清楚，不能只报「缺少认证 cookie」。
+const looksLikePreflight = text =>
+  /-X\s+['"]?OPTIONS\b/i.test(text) ||
+  /access-control-request-(?:method|headers)\s*:/i.test(text);
+
 const parseCookieString = raw => {
-  const text = String(raw ?? '');
+  const text = normalizeCurlText(raw);
   // cURL 里是 -H 'cookie: a=b; c=d'（也可能带 -b 'a=b; c=d'）；
   // DevTools 的 Copy as cURL 有时把 cookie 拆成多个 -H。全部收集后合并。
+  // 引号类同时接受 ' 和 " —— 归一化后 cmd 格式也是 "。
   const pairs = [];
   const headerRe = /(?:^|[\s'"])(?:-H|--header)\s+['"]([^'"]*)['"]/gi;
   let m;
@@ -86,8 +107,13 @@ const parseCookieString = raw => {
   // -b 'a=b; c=d'
   const bRe = /(?:^|[\s'"])(?:-b|--cookie)\s+['"]([^'"]*)['"]/gi;
   while ((m = bRe.exec(text))) for (const part of m[1].split(';')) pushPair(part, pairs);
-  // 兜底：整段就是裸 cookie 串
-  if (!pairs.length) for (const part of text.split(';')) pushPair(part, pairs);
+  // 兜底：整段就是裸 cookie 串。
+  // 但不能对 cURL 文本做这件事 —— 那会把 "--url https://..." 之类的参数当成 cookie，
+  // 造出一堆垃圾键值，反而掩盖「这条请求本来就没带 cookie」的真实原因。
+  const looksLikeCurl = /\bcurl\b|(?:^|\s)-[HbX]\s/i.test(text);
+  if (!pairs.length && !looksLikeCurl) {
+    for (const part of text.split(';')) pushPair(part, pairs);
+  }
   const seen = new Map();
   for (const p of pairs) if (!seen.has(p.name)) seen.set(p.name, p);
   return [...seen.values()];
@@ -111,9 +137,28 @@ const jwtPayload = value => {
   } catch { return null; }
 };
 
-export async function importVideoSession({ platform, rawCookie, configFile }) {
+export async function importVideoSession({ platform, rawCookie, configFile, origin: originOverride }) {
   const spec = PLATFORMS[platform];
   if (!spec) throw new Error('不支持的 platform: ' + platform + '（可用：' + Object.keys(PLATFORMS).join(', ') + '）');
+
+  // 2026-12-06：海螺有国内站（hailuoai.com）与国际站（hailuoai.video）两套账号，
+  // 同一份 _token 不能跨站用。默认取 spec.origin，可用 --origin 显式指定另一站。
+  // 只允许 spec.domains 里列过的站点 —— 防止把 cookie 写到任意域名。
+  let origin = spec.origin;
+  if (originOverride) {
+    const wanted = String(originOverride).replace(/\/+$/, '');
+    const host = (() => { try { return new URL(wanted).hostname; } catch { return null; } })();
+    if (!host) throw new Error('--origin 不是合法 URL: ' + originOverride);
+    const allowed = spec.domains.map(d => d.replace(/^\./, ''));
+    if (!allowed.includes(host)) {
+      throw new Error('--origin 的域名不在该平台白名单内。允许：' + allowed.join(' / ') + '；收到：' + host);
+    }
+    if (!/^https:\/\//.test(wanted)) throw new Error('--origin 必须是 https://');
+    origin = wanted;
+  }
+  // 写进 cookie 的 domain 用 origin 对应的那一条（hailuo 的 .com / .video 各有自己的域）。
+  const originHost = new URL(origin).hostname;
+  const cookieDomain = spec.domains.find(d => d.replace(/^\./, '') === originHost) ?? spec.domains[0];
 
   const config = new ConfigStore(resolve(configFile ?? resolve(ROOT, 'config.local.json')));
   await config.load();
@@ -123,7 +168,18 @@ export async function importVideoSession({ platform, rawCookie, configFile }) {
   if (!file) throw new Error(platform + ' 账号没有 credentials.file');
 
   const pairs = parseCookieString(rawCookie);
-  if (!pairs.length) throw new Error('没能从输入里解析出任何 cookie');
+  if (!pairs.length) {
+    // 预检请求（OPTIONS）是浏览器自动发的 CORS 探测，规范上不带 cookie。
+    // 复制到它时一条 cookie 都解析不出来，必须直接点明，否则用户会反复重试同一条。
+    if (looksLikePreflight(normalizeCurlText(rawCookie))) {
+      throw new Error(
+        '复制的是预检请求（OPTIONS / access-control-request-*），这类请求永远不带 cookie。\n' +
+        '请在 Network 面板里改选同域名下 **Method 为 GET 或 POST** 的那条（通常是列表里靠下的同名请求），' +
+        '再右键 Copy as cURL。'
+      );
+    }
+    throw new Error('没能从输入里解析出任何 cookie');
+  }
   const wanted = pairs.filter(p => spec.auth.includes(p.name));
   if (!wanted.length) {
     throw new Error('缺少认证 cookie。需要其一：' + spec.auth.join(' / ') +
@@ -143,7 +199,7 @@ export async function importVideoSession({ platform, rawCookie, configFile }) {
   const cookies = wanted.map(p => ({
     name: p.name,
     value: p.value,
-    domain: spec.domains[0],
+    domain: cookieDomain,
     path: '/',
     secure: true,
     httpOnly: true,
@@ -156,7 +212,7 @@ export async function importVideoSession({ platform, rawCookie, configFile }) {
   const session = {
     platform,
     principal: null,
-    origin: spec.origin,
+    origin,
     cookies,
     identityEvidence: { kind: 'pending-direct-verification' },
     // 2026-11-28：vidu 的 JWT 只当 Cookie 用，**不能**写成 accessToken ——
@@ -204,7 +260,7 @@ if (process.argv[1] && import.meta.url === new URL('file://' + resolve(process.a
     if (!rawCookie) { console.error('需要 --cookie "..." 或 --cookie-file PATH'); process.exitCode = 2; }
     else {
       try {
-        const r = await importVideoSession({ platform, rawCookie, configFile: opt('--config') });
+        const r = await importVideoSession({ platform, rawCookie, configFile: opt('--config'), origin: opt('--origin') });
         console.log(JSON.stringify(r, null, 1));
       } catch (e) {
         console.error('导入失败: ' + (e?.message ?? e));
