@@ -41,7 +41,15 @@ const clineRefreshFlights=new Map();
 // A transient network blip must never lock the account forever. Mirror the retryAt cooldown that
 // codearts/raccoon already publish: only credential failures (no retryAt) keep the permanent block.
 const CLINE_RETRY_COOLDOWN=60000;
-const clineBlockedRefresh=cached=>new AppError(cached?.retryAt?'Cline 续期遇到临时故障；稍后自动重试':'Cline 上次续期未确认；等待本机登录态更新',cached?.retryAt?503:401,'cline_refresh_needs_login');
+// Two different things were reported as one: "the renewal hit a blip, retry later" (503, self-healing)
+// and "the credential is dead upstream, a human must sign in again" (401, permanent). Collapsing them
+// told the user to wait for a login that would never arrive, and the card fell through to "待检查"
+// because the 401 carried no recognisable re-login code.
+// invalid_grant is the RFC 6749 answer for a revoked/consumed refresh token: only a new browser
+// sign-in can fix it. Everything else credential-ish stays in the "unconfirmed" bucket.
+const CLINE_REAUTH_REASONS=new Set(['invalid_grant','invalid_token','unauthorized_client','access_denied']);
+const clineNeedsRelogin=cached=>Object.assign(new AppError('Cline 登录已失效（refresh token 被上游作废：invalid_grant）。请在 Cline 客户端重新登录后点「重新核验」',401,'cline_reauth_required'),{refreshFailure:'invalid_grant',reauthRequired:true});
+const clineBlockedRefresh=cached=>cached?.reauthRequired||CLINE_REAUTH_REASONS.has(String(cached?.refreshFailure??''))?clineNeedsRelogin(cached):new AppError(cached?.retryAt?'Cline 续期遇到临时故障；稍后自动重试':'Cline 上次续期未确认；等待本机登录态更新',cached?.retryAt?503:401,'cline_refresh_needs_login');
 const clineExpiry=value=>typeof value==='number'&&Number.isFinite(value)?(value<1e12?value*1000:value):typeof value==='string'?Date.parse(value):NaN;
 function clineClaims(token){try{return JSON.parse(Buffer.from(String(token).replace(/^workos:/i,'').split('.')[1],'base64url').toString('utf8'));}catch{return {};}}
 
@@ -51,7 +59,14 @@ export async function refreshClineAuth(auth,{fetchImpl=fetch,signal,now=Date.now
  try{response=await fetchImpl(CLINE_REFRESH_URL,{method:'POST',redirect:'error',signal:active,headers:{'Content-Type':'application/json'},body:JSON.stringify({refreshToken:auth.refreshToken,grantType:'refresh_token'})});}
  catch{throw Object.assign(new AppError('Cline 续期请求未确认；未自动重试',503,'cline_refresh_unconfirmed'),{retryable:true});}
  const data=await readBoundedJson(response,active);
- if(!response.ok)throw Object.assign(new AppError(`Cline 官方续期失败 (HTTP ${response.status})`,response.status,'cline_refresh_failed'),response.status>=500||response.status===429?{retryable:true}:{});
+ if(!response.ok){
+  // The upstream answers {"success":false,"error":"failed to refresh token: invalid_grant"} with HTTP 400.
+  // That is a dead credential, not a flaky server: no amount of retrying brings it back.
+  const reason=String(data?.error??data?.error_description??data?.message??'').toLowerCase();
+  if(CLINE_REAUTH_REASONS.has(reason.replace(/^.*?:\s*/,''))||CLINE_REAUTH_REASONS.has(reason)||/\binvalid_grant\b/.test(reason))
+   throw Object.assign(clineNeedsRelogin(),{refreshFailure:'invalid_grant',reauthRequired:true});
+  throw Object.assign(new AppError(`Cline 官方续期失败 (HTTP ${response.status})`,response.status,'cline_refresh_failed'),response.status>=500||response.status===429?{retryable:true}:{});
+ }
  const d=data?.data;let token=d?.accessToken;
  if(data?.success!==true||typeof token!=='string'||!token||/[\r\n]/.test(token))throw new AppError('Cline 续期响应格式错误',502,'cline_refresh_invalid');
  if(String(auth.accessToken).startsWith('workos:')&&!token.startsWith('workos:'))token='workos:'+token;
@@ -82,7 +97,7 @@ async function cachedClineAuth(file,original,sourceHash,options={}) {
    if(latest.accessToken)auth={...original,...latest};
    if(clineExpiry(auth?.expiresAt)>now+60000)return auth;
   }
-  let refreshed;try{refreshed=await refreshClineAuth(auth,options);}catch(error){await writeFile(cacheFile,JSON.stringify({...auth,sourceHash,refreshFailure:error.code??'cline_refresh_unconfirmed',failedAt:now,...(error.retryable?{retryAt:now+CLINE_RETRY_COOLDOWN}:{})}),{mode:0o600});throw error;}
+  let refreshed;try{refreshed=await refreshClineAuth(auth,options);}catch(error){await writeFile(cacheFile,JSON.stringify({...auth,sourceHash,refreshFailure:error.refreshFailure??error.code??'cline_refresh_unconfirmed',failedAt:now,...(error.reauthRequired?{reauthRequired:true}:{}),...(error.retryable?{retryAt:now+CLINE_RETRY_COOLDOWN}:{})}),{mode:0o600});throw error;}
   // Identity/expiry validation precedes publication. Original application credentials remain untouched.
   // A successful renewal must clear the failure markers inherited from the poisoned cache read,
   // otherwise the account stays "待检查" even after a valid token was obtained.

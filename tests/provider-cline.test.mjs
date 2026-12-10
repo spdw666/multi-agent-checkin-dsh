@@ -33,7 +33,11 @@ test('Cline renewal cache is source-bound, single-flight, preserves original fil
   assert.equal(calls,1);assert.equal(a.token,b.token);assert.equal(await readFile(f.file,'utf8'),original);
   const cache=JSON.parse(await readFile(cacheFile,'utf8'));assert.equal(cache.refreshToken,'refresh-rotated');assert.equal(typeof cache.sourceHash,'string');
   await resolveClineCredential(account,{},options);assert.equal(calls,1);
-  const failed={...options,now:now+180000,fetchImpl:async(url,o)=>{calls++;assert.equal(JSON.parse(o.body).refreshToken,'refresh-rotated');return Response.json({error:'invalid_grant'},{status:400})}};
+  // 2026-12-10: invalid_grant is not "the renewal failed", it is "this refresh token is dead upstream".
+  // The fixture used to be invalid_grant, which made the assertion encode the very confusion being fixed
+  // (a dead credential reported as a transient failure). A genuine non-retryable upstream rejection now
+  // carries its own reason, and the dead-credential case gets its own test below.
+  const failed={...options,now:now+180000,fetchImpl:async(url,o)=>{calls++;assert.equal(JSON.parse(o.body).refreshToken,'refresh-rotated');return Response.json({error:'failed to refresh token: account_suspended'},{status:400})}};
   await assert.rejects(resolveClineCredential(account,{},failed),{code:'cline_refresh_failed'});
   await assert.rejects(resolveClineCredential(account,{},failed),{code:'cline_refresh_needs_login'});assert.equal(calls,2);
   await writeFile(f.file,JSON.stringify({...old,accessToken:'new-source-token',expiresAt:now+3600000}));
@@ -333,5 +337,42 @@ test('Cline rechecks successful, failed and expired newer rotation under the pro
    if(mode==='failed')await assert.rejects(request,{code:'cline_refresh_needs_login'});else assert.equal((await request).token,TOKEN);
    assert.equal(injected,1);assert.equal(calls,mode==='expired'?1:0);assert.equal(await readFile(f.file,'utf8'),original);
   }finally{fs.default.open=originalOpen;syncBuiltinESMExports();await f.cleanup();}
+ }
+});
+
+// 2026-12-10 回归：refresh token 被上游作废（invalid_grant）时，必须报"需要重新登录"，
+// 而不是"上次续期未确认；等待本机登录态更新"——后者让用户无限期等一个永远不会到来的登录，
+// 卡片还会因为 401 没有可识别的重登码而落到"待检查"。
+test('Cline revoked refresh token is reported as a re-login requirement, not a transient failure',async()=>{
+ const f=await fixture();const now=Date.now(),account={credentials:{file:f.file}},cacheFile=f.file+'.revoked-cache';
+ try{
+  await writeFile(f.file,JSON.stringify({accessToken:TOKEN,refreshToken:'refresh-dead',expiresAt:now-1000}));
+  const revoked={now,cacheFile,fetchImpl:async()=>Response.json({data:'',error:'failed to refresh token: invalid_grant',success:false},{status:400})};
+  const first=await resolveClineCredential(account,{},revoked).catch(e=>e);
+  assert.equal(first.code,'cline_reauth_required');
+  assert.equal(first.status,401);
+  assert.equal(first.reauthRequired,true);
+  assert.equal(first.retryable,undefined,'a dead credential must not advertise itself as retryable');
+  assert.match(first.message,/invalid_grant/);
+  // The cached verdict survives: a second call must not hammer the upstream with a token we know is dead.
+  const cached=await resolveClineCredential(account,{},revoked).catch(e=>e);
+  assert.equal(cached.code,'cline_reauth_required');
+ }finally{await f.cleanup();}
+});
+
+// 控制组：真正的临时故障仍然可重试（503 + retryAt），不能被上面的修复顺手拆掉。
+test('Cline server-side 5xx and 429 stay retryable after the re-login split',async()=>{
+ for(const status of [500,429]){
+  const f=await fixture();const now=Date.now(),account={credentials:{file:f.file}},cacheFile=f.file+'.ctl-'+status;
+  try{
+   await writeFile(f.file,JSON.stringify({accessToken:TOKEN,refreshToken:'refresh-live',expiresAt:now-1000}));
+   const opts={now,cacheFile,fetchImpl:async()=>Response.json({error:'boom'},{status})};
+   const e=await resolveClineCredential(account,{},opts).catch(err=>err);
+   assert.equal(e.code,'cline_refresh_failed');
+   assert.equal(e.retryable,true);
+   assert.equal(e.reauthRequired,undefined);
+   const cache=JSON.parse(await readFile(cacheFile,'utf8'));
+   assert.equal(typeof cache.retryAt,'number','a transient failure must publish a cooldown, not a permanent block');
+  }finally{await f.cleanup();}
  }
 });

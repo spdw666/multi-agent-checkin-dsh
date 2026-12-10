@@ -17,11 +17,38 @@ try {
   else if(command==='init'){await initConfig(configFile);const s=await createService(configFile);emit({initialized:true,configFile,keysFile:s.keysFile});await s.close();}
   else if(command==='start'){
     const c=new ConfigStore(configFile);await c.load();const runtimeFile=join(c.dataDir,'runtime.json');
-    try{const state=await readJson(runtimeFile);const r=await fetch(state.baseUrl+'/health',{signal:AbortSignal.timeout(1500)});if(r.ok){emit({running:true,...state});process.exit(0)}}catch{}
+    // runtime.json is the only thing the old probe trusted. It is deleted by a graceful shutdown
+    // (serve's stop() unlinks it) and never written back by a serve that crashed after listening,
+    // so "file missing" does not mean "nothing is listening". Probing the configured host:port
+    // directly is the only honest answer, and it keeps a healthy gateway from being re-spawned.
+    // One short probe is not enough: a gateway busy serving a model call can miss a 1.5s window,
+    // and reporting that as 'start failed' is exactly the lie this branch exists to avoid.
+    const healthy=async baseUrl=>{for(let attempt=0;attempt<3;attempt++){try{const r=await fetch(baseUrl+'/health',{signal:AbortSignal.timeout(4000)});if(r.ok){const body=await r.json();if(body?.service==='ai-credit-gateway')return body}}catch{}if(attempt<2)await new Promise(r=>setTimeout(r,300))}return null};
+    let live=null;
+    try{const state=await readJson(runtimeFile);if(await healthy(state.baseUrl))live=state}catch{}
+    if(!live){
+      const host=c.value?.server?.host??'127.0.0.1',port=c.value?.server?.port;
+      const probe=`http://${host.includes(':')?'['+host+']':host}:${port}`;
+      if(await healthy(probe)){
+        // Recovered from the port itself: rewrite runtime.json so the next call is cheap, but never
+        // invent a pid. A stale pid here would make the wait loop below compare against a stranger.
+        live={baseUrl:probe,configFile};try{const prior=await readJson(runtimeFile);if(prior?.pid)live.pid=prior.pid}catch{}
+        await mkdir(c.dataDir,{recursive:true});await atomicJson(runtimeFile,{...live}).catch(()=>{});
+      }
+    }
+    if(live){emit({running:true,...live});process.exit(0)}
     await mkdir(c.dataDir,{recursive:true});const log=await open(join(c.dataDir,'service.log'),'a');
     const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'serve','--config',configFile],{detached:true,windowsHide:true,stdio:['ignore',log.fd,log.fd]});child.unref();await log.close();
     let state;for(let i=0;i<40;i++){await new Promise(r=>setTimeout(r,250));try{state=await readJson(runtimeFile);if(state.pid===child.pid){const r=await fetch(state.baseUrl+'/health',{signal:AbortSignal.timeout(500)});if(r.ok)break;}}catch{}state=undefined;}
-    if(!state)throw new Error('Background startup failed; inspect data/service.log');emit({started:true,...state});
+    if(!state){
+      // The child may have lost a race to a gateway that bound the port a moment ago (EADDRINUSE in
+      // service.log). Treat a healthy port as success rather than reporting a failure the user cannot act on.
+      const host=c.value?.server?.host??'127.0.0.1',port=c.value?.server?.port;
+      const probe=`http://${host.includes(':')?'['+host+']':host}:${port}`;
+      if(await healthy(probe)){emit({started:true,adopted:true,baseUrl:probe,configFile});process.exit(0)}
+      throw new Error('Background startup failed; inspect data/service.log');
+    }
+    emit({started:true,...state});
   }else if(command==='serve'){
     const s=await createService(configFile);let runtime,stopping=false;
     const detachMemory=attachProjectMemory(s);
