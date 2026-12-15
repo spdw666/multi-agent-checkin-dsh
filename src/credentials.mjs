@@ -152,7 +152,12 @@ export class CredentialManager {
     }
     const binding=this.ledger.bind(account.id,account.platform,credential.principal);
     if(!binding.ok)throw new AppError('Desktop account changed; explicitly rebind this account before using it',409,'principal_changed');
-    if(Number.isFinite(credential.expiresAtMs)&&credential.expiresAtMs<=Date.now())throw new AppError('Desktop token expired; reopen the client to renew login, then recheck',401,'credential_expired');
+    // 2026-12-15：expiresAtMs 只说明「导入时上游报告的期限」，不是令牌死亡的证据。
+    // 豆包 vault 记 2026-12-13 到期，但 12-15 实测 /alice/* 全部 200、当天签到 200 分、历史 17 天连续——
+    // 纯本地按这个字段拦死，会让一个仍然可用的会话连 provider 都走不到（与 2026-11-26 视频站同一类误判）。
+    // 豆包的死活由 doubaoHealth 的真实请求决定：上游 401 会如实抛错，不需要本地猜。
+    const selfVerifyingExpiry=new Set(['doubao']);
+    if(!selfVerifyingExpiry.has(account.platform)&&Number.isFinite(credential.expiresAtMs)&&credential.expiresAtMs<=Date.now())throw new AppError('Desktop token expired; reopen the client to renew login, then recheck',401,'credential_expired');
     return {...credential,principalHash:binding.fingerprint};
   }
   async readWorkBuddyNative(account,{principal,edition}={}) {
