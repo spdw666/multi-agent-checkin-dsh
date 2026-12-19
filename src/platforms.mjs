@@ -39,6 +39,16 @@ const DAILY_RECONCILIATION_SOURCES={
 // 无证据的模型保持上游声明，避免误导调用方发出超窗请求后被上游 400。
 const TRAE_MEASURED_CONTEXT_FLOORS=Object.freeze({'deepseek-v4.1-flash':1000000});
 
+// 只有「凭据被上游拒绝」才值得重读一次文件。业务 4xx、限流、超时都不重读：
+// 它们与凭据新旧无关，重读只会把同一个错误再打一次上游。
+function isAuthRejected(error){
+  if(!error)return false;
+  if(error.status===401||error.status===403)return true;
+  return /^(provider_auth_rejected|provider_login_required|provider_decrypt_failed|provider_storage_format|credential_missing|credential_expired|workbuddy_channel_rejected)$/.test(String(error.code??''));
+}
+// 判据本身值得单独断言：它决定「要不要重读一次文件」，放宽会把限流/超时也拖进来。
+export const __test_isAuthRejected=isAuthRejected;
+
 export class Platforms {
   constructor(config,credentials){this.config=config;this.credentials=credentials;this.wb=new WorkBuddyUpstreamClient();this.quotaCache=new Map();this.catalogs=new Map();this.catalogFlights=new Map();this.trae=new Map();}
   account(id){return this.credentials.account(id);}
@@ -55,6 +65,27 @@ export class Platforms {
     if(!compared)throw new AppError('WorkBuddy 读取恢复缺少稳定账号身份',409,'wb_read_refresh_identity_unverified');
     if(workBuddyEdition(newer)!==workBuddyEdition(credential))throw new AppError('WorkBuddy 恢复登录态版本不符',409,'wb_login_domain_mismatch');
     if(newer.accessToken===credential.accessToken&&(newer.domain??'')===(credential.domain??''))return null;
+    return newer;
+  }
+  async rereadRejectedDesktopCredential(id,rejected) {
+    // CodeBuddy / WorkBuddy AI 的凭据是客户端 SQLite 里的加密 blob，网关没有续期能力。
+    // 客户端在后台刷新后把新 token 写回文件，网关这一轮读到的可能是刷新前那一版 ——
+    // 上游回 401，但账号本身是好的。这里强制重读一次文件：
+    //  - 读到**不同**的 accessToken → 返回它，调用方重试一次；
+    //  - 读到**相同**的 → 返回 null，让原来的 401 原样上抛（不假装成功）；
+    //  - 重读本身失败 → 返回 null，保留原错误，不把「读文件失败」盖成「凭据失效」。
+    // 只读文件、不发任何续期请求、不写客户端状态。
+    if(!rejected||typeof rejected.accessToken!=='string'||!rejected.accessToken)return null;
+    let newer;
+    try{ newer=await this.credentials.resolve(id,{force:true}); }
+    catch{ return null; }
+    if(!newer||typeof newer.accessToken!=='string'||!newer.accessToken)return null;
+    if(newer.accessToken===rejected.accessToken)return null;
+    // 换号保护：重读出来的身份必须仍是同一个账号，否则是「桌面客户端换了登录账号」，
+    // 那是 409 principal_changed 的语义，不能当成「同一账号的新 token」去重试。
+    for(const field of ['principalHash','principal','uid'])if(rejected[field]!==undefined&&rejected[field]!==null&&String(rejected[field]).trim()){
+      if(newer[field]===undefined||newer[field]===null||String(newer[field])!==String(rejected[field]))return null;
+    }
     return newer;
   }
   async reconciliationSource(id) {
@@ -157,7 +188,21 @@ export class Platforms {
     const a=this.account(id);
     if(a.platform==='freeapi')return freeProviderHealth(await this.credentials.resolve(id));
     if(desktopProviderKinds.has(a.platform)){
-      const p=await desktopProvider(a.platform),c=await this.credentials.resolve(id);const ups=this.config?.value?.upstreams;const up=Array.isArray(ups)?ups.find(u=>u.kind===a.platform&&u.accountId===id&&u.enabled!==false):undefined;let h=await p.health(c,{account:a,upstream:up});
+      const p=await desktopProvider(a.platform),c=await this.credentials.resolve(id);const ups=this.config?.value?.upstreams;const up=Array.isArray(ups)?ups.find(u=>u.kind===a.platform&&u.accountId===id&&u.enabled!==false):undefined;let h;
+      try{ h=await p.health(c,{account:a,upstream:up}); }
+      catch(error){
+        // 2026-12-19：CodeBuddy / WorkBuddy AI 的凭据是**只读**客户端 SQLite 里的
+        // 加密 blob，网关自己没有续期能力。客户端在后台刷新后把新 token 写回文件，
+        // 而网关读的可能是刷新前那一版 —— 于是上游 401、卡片显示「接口拒绝」，
+        // 但同一时刻客户端是好好的、token 也没过期。
+        // 这里只做一件事：**401 时重读一次文件**，读到新 token 就重试一次。
+        // 不伪造、不调续期端点、不写客户端文件；读不到新值就原样上抛。
+        if(!isAuthRejected(error)) throw error;
+        const newer=await this.rereadRejectedDesktopCredential(id,c);
+        if(!newer) throw error;
+        h=await p.health(newer,{account:a,upstream:up});
+        h={...h,credentialReread:true};
+      }
       if(a.platform==='loomy'&&c.principalHash&&this.credentials.ledger?.claimReceipt){
         const ledger=this.credentials.ledger,day=dayIn(new Date(),'Asia/Shanghai');
         for(const task of a.tasks??[])if(task.enabled&&['daily-quota','daily-checkin'].includes(task.id)){
