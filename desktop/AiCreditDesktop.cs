@@ -2545,6 +2545,7 @@ namespace AiCreditDesktop {
                 case "update_available": return "有新版本";
                 case "current": return "已是最新";
                 case "ahead": return "高于官方源";
+                case "cli_only": return "命令行版已装";
                 case "no_source": return "无公开来源";
                 case "not_detected": return "未检测到安装";
                 case "disabled": return "已停用";
@@ -2577,15 +2578,21 @@ namespace AiCreditDesktop {
                 return;
             }
             if(state=="running")summary.Text="正在检查…";
-            int updates = 0, total = 0, noSource = 0;
+            int updates = 0, total = 0, noSource = 0, cliOnly = 0;
             foreach (var target in Json.Rows(report, "targets")) {
                 total++;
                 string status = Json.Get(target, "status");
                 if (status == "update_available") updates++;
                 if (status == "no_source") noSource++;
+                if (status == "cli_only") cliOnly++;
                 string installed = Json.Get(target, "installed", "—");
                 string apiVersion = Json.Get(target, "apiVersion");
                 if (!string.IsNullOrEmpty(apiVersion) && apiVersion != installed) installed += "（内部 " + apiVersion + "）";
+                // 内核/渠道版本比对：官方接口只认 genieVersion / tronBuildVersion，
+                // 两个内核号相同就判「已是最新」，但产品版本可能并不一致。把口径标在版本列上，
+                // 避免这张表被读成「产品版本已最新」。
+                string apiVersionLabel = Json.Get(target, "apiVersionLabel");
+                if (!string.IsNullOrEmpty(apiVersionLabel)) installed += "（比对 " + apiVersionLabel + "）";
                 string detail = Json.Get(target, "error");
                 if (string.IsNullOrEmpty(detail)) detail = Json.Get(target, "note");
                 int index = grid.Rows.Add(
@@ -2599,7 +2606,7 @@ namespace AiCreditDesktop {
                 grid.Rows[index].Tag = target;if(Json.Get(target,"id")==selected)grid.CurrentCell=grid.Rows[index].Cells[0];
             }
             if (total == 0) { summary.Text = "清单为空"; return; }
-            summary.Text = total + " 个客户端 · " + updates + " 个有新版本" + (noSource > 0 ? " · " + noSource + " 个无公开来源" : "") + " · 检查于 " + When(Json.Get(report, "checkedAt"));
+            summary.Text = total + " 个客户端 · " + updates + " 个有新版本" + (cliOnly > 0 ? " · " + cliOnly + " 个命令行版" : "") + (noSource > 0 ? " · " + noSource + " 个无公开来源" : "") + " · 检查于 " + When(Json.Get(report, "checkedAt"));
             if(state=="running"){var progress=ActivityData.Child(ActivityData.Child(report,"batch"),"progress");summary.Text="正在联网 · 完成 "+Json.Get(progress,"completed","0")+" / "+Json.Get(progress,"total",total.ToString())+" · 联网 "+Json.Get(progress,"running","0")+" · 重试 "+Json.Get(progress,"retrying","0");}
             if (updates > 0) summary.ForeColor = Theme.Warning; else summary.ForeColor = Theme.Muted;PresentDetail();
         }

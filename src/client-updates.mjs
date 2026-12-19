@@ -17,8 +17,10 @@ export const CLIENT_UPDATE_STATE_KEY = 'client-updates';
 // version 类型：
 //   json      读指定 JSON 文件的字段（field 支持 a.b）
 //   asar      读 resources/app.asar 内 package.json 的 version
-//   asarUnpacked 读 resources/app.asar.unpacked/package.json
+//   asarUnpacked 读 resources/app.asar.unpacked/package.json（缺失时回落到 app.asar 内清单）
 //   exe       读 PE 文件版本（ProductVersion）
+//             spec.cliOnly=true 表示这是只有命令行、没有桌面壳的安装形态：
+//             能读到版本，但不能拿它跟官方「桌面版」发布号比较（OpenCode 就是这样）。
 // latest 类型：
 //   genie     https://<base>/v2/update?platform=<platform>&version=<apiVersion>
 //   feed      electron-updater 的 latest.yml（解析 version 行）
@@ -45,6 +47,9 @@ export const DEFAULT_TARGETS = [
     install: 'D:\\CodeBuddy CN',
     version: {type: 'json', file: 'resources/app/product.json', field: 'version', apiField: 'genieVersion'},
     latest: {type: 'genie', base: 'https://www.workbuddy.cn', platform: 'ide-win32-x64-user'},
+    // 产品版本（product.json version，如 1.122.1）与 genie 内核版本（genieVersion，如 5.0.0）
+    // 不是一回事；官方接口只认后者。两边内核版本相同就判 same，不代表产品版本已最新。
+    apiVersionLabel: 'genie 内核版本',
     note: '同一 genie 内核；API 用 genieVersion 比较'
   },
   {
@@ -52,6 +57,7 @@ export const DEFAULT_TARGETS = [
     install: 'D:\\CodeBuddy',
     version: {type: 'json', file: 'resources/app/product.json', field: 'version', apiField: 'genieVersion'},
     latest: {type: 'genie', base: 'https://www.codebuddy.ai', platform: 'ide-win32-x64-user'},
+    apiVersionLabel: 'genie 内核版本',
     note: '官方客户端内更新检查已禁用，这里直接查官方接口'
   },
   {
@@ -73,6 +79,10 @@ export const DEFAULT_TARGETS = [
     install: 'D:\\Loomy',
     version: {type: 'asarUnpacked'},
     latest: {type: 'feed', url: 'https://static-res.xfinfr.com/loomy/win'},
+    // 2.x 是另一条发布线：本机 app-update.yml 的 updaterCacheDirName 是
+    // loomy-desktop-v2-updater，但公开 feed 仍停在 0.9.39（releaseDate 2026-10-10）。
+    // 试过 win2 / v2 / win-v2 / latest-2 / beta / stable 全 404，没有 2.x 的公开源。
+    aheadNote: '官方公开更新源仍停在 0.9.x（2026-10-10），本机 2.x 属另一条发布线且没有公开 feed；请以 Loomy 客户端内更新为准',
     note: ''
   },
   {
@@ -100,7 +110,10 @@ export const DEFAULT_TARGETS = [
     id: 'opencode', name: 'OpenCode 桌面版', platform: 'opencode',
     install: join(LOCAL, 'Programs', '@opencodedesktop'),
     installFallbacks: [join(LOCAL, 'Programs', 'ai.opencode.desktop')],
-    version: {type: 'asar'},
+    // 本机（以及不少用户）装的是 OpenCode CLI：目录里只有 resources/opencode-cli.exe，
+    // 没有 app.asar 桌面壳。旧配置按 asar 读必然 ENOENT，于是显示「未检测到安装」——
+    // 那是在报「没有桌面壳」，不是在报「没装」。先按 CLI 读，读不到再退回桌面壳。
+    version: {type: 'exe', file: 'resources/opencode-cli.exe', cliOnly: true, fallback: {type: 'asar'}},
     latest: {type: 'json', url: 'https://opencode.ai/update/api/latest/desktop/opencode/', field: 'version'},
     note: ''
   },
@@ -123,6 +136,9 @@ export const DEFAULT_TARGETS = [
       // 与 mid/did 一样运行时从 storage.json 读，见 traeUpdateIdentity。
       versionCode: '20250325', pid: '7409949320595642651'
     },
+    // appVersion（如 3.4.38）是产品版本，tronBuildVersion（如 2.3.119685）是 Tron 构建号；
+    // 官方 check_update 接口只回构建号，所以构建号相同只证明「内核同步」，不证明产品版本最新。
+    apiVersionLabel: 'Tron 构建号',
     note: '字节 ICUBE 更新接口；按 tron 构建号比较'
   },
   {
@@ -296,13 +312,29 @@ export async function readInstalledVersion(target) {
     // yields a version, so "not detected" still names the path actually expected.
     let primary = null;
     for (const root of [target.install, ...fallbacks]) {
-      const found = await readInstalledVersionAt(target, spec, root);
+      const found = await readInstalledVersionWithFallback(target, spec, root);
       if (found.installed) return found;
       if (!primary) primary = found;
     }
     return primary;
   }
-  return readInstalledVersionAt(target, spec, target.install);
+  return readInstalledVersionWithFallback(target, spec, target.install);
+}
+
+// A target may declare a second layout for the same install root. OpenCode is the
+// motivating case: the CLI-only install has no desktop shell, so reading app.asar
+// raises ENOENT and the row said "not installed" for a working CLI. Try the
+// declared layout first; only fall through when it yields no version, and keep the
+// primary error when neither works so "not detected" still names the expectation.
+async function readInstalledVersionWithFallback(target, spec, root) {
+  const primary = await readInstalledVersionAt(target, spec, root);
+  // Only annotate when the declared layout really is the CLI-only one, so every
+  // other target keeps exactly the shape it had before.
+  if (primary.installed) return spec.cliOnly === true ? {...primary, cliOnly: true} : primary;
+  if (!spec.fallback) return primary;
+  const {fallback, ...base} = spec;
+  const secondary = await readInstalledVersionAt(target, {...base, ...fallback}, root);
+  return secondary.installed ? secondary : primary;
 }
 
 async function readInstalledVersionAt(target, spec, root) {
@@ -349,7 +381,19 @@ async function readInstalledVersionAt(target, spec, root) {
       return {installed, apiVersion: installed, path: root};
     }
     if (spec.type === 'asarUnpacked') {
-      const data = JSON.parse(await readFile(join(root, 'resources/app.asar.unpacked/package.json'), 'utf8'));
+      // `app.asar.unpacked/` only ever holds the entries the packer chose to keep
+      // outside the archive (native modules, usually `node_modules/**`). A client
+      // whose package.json stays packed therefore has an unpacked directory but no
+      // unpacked manifest — Loomy 2.0.2 is exactly that shape, and reading only the
+      // unpacked copy reported a fully installed client as "not detected" (ENOENT).
+      // Fall back to the archive manifest before declaring the install missing.
+      let data;
+      try {
+        data = JSON.parse(await readFile(join(root, 'resources/app.asar.unpacked/package.json'), 'utf8'));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+        data = await asarReadJson(join(root, 'resources/app.asar'));
+      }
       const installed = String(data.version ?? '').trim();
       return {installed, apiVersion: installed, path: root};
     }
@@ -719,7 +763,6 @@ function statusFor(compare) {
   if (compare === 'older') return 'ahead';
   return 'unknown';
 }
-
 // Source identity is available even when DNS/TLS/HTTP or parsing fails. Do not
 // include the Trae installation identifiers in a newly constructed failure URL.
 function updateSource(target, installed = '', apiVersion = '') {
@@ -876,9 +919,25 @@ export async function checkTarget(target, base, {timeoutMs = 15000, fetchImpl = 
         ? String(value).replace(/^(\d+\.\d+\.\d+)-\d+$/, '$1') : value;
       result.compare = compareVersions(comparable(detected.apiVersion || detected.installed), comparable(latestResult.latest));
       result.status = statusFor(result.compare);
-      if (result.status === 'ahead') {
-        // 官方源版本低于本机：常见于官方撤回/灰度发布或 CDN 源未同步，不是本机算错版本。
-        result.note = [target.note, '官方更新源当前返回的版本低于本机，可能是官方撤回、灰度发布或源未同步'].filter(Boolean).join('；');
+      if (detected.cliOnly) {
+        // 只有命令行、没有桌面壳：本机能读到版本，但它和官方「桌面版」发布号不是同一条线
+        // （本机 OpenCode CLI 1.4.4 / 服务 2.6.1 vs 官方桌面版 2.6.1），比较结果没有意义。
+        // 明确说「CLI 已装」而不是「已是最新」，也不把 CLI 版本冒充桌面版版本。
+        result.cliOnly = true;
+        result.status = 'cli_only';
+        result.compare = 'unknown';
+        result.note = [target.note, '本机是命令行安装（只有 opencode-cli.exe，无桌面壳）；官方源发布号是桌面版，不与 CLI 版本比较']
+          .filter(Boolean).join('；');
+      } else if (result.status === 'ahead') {
+        // 官方源版本低于本机：常见于官方撤回、灰度发布、源未同步，或官方把大版本挪到了
+        // 另一条发布线而这条 feed 没人更新。target.aheadNote 可以写具体是哪种。
+        result.note = [target.note, target.aheadNote ?? '官方更新源当前返回的版本低于本机，可能是官方撤回、灰度发布或源未同步']
+          .filter(Boolean).join('；');
+      }
+      if (target.apiVersionLabel && String(detected.apiVersion || '') !== String(detected.installed || '')) {
+        // 该目标比的是内核/渠道版本（genieVersion、tronBuildVersion），不是真实产品版本，
+        // 所以两边数字相同不代表「已是最新」。把口径透给 UI，别让表格读成假绿。
+        result.apiVersionLabel = target.apiVersionLabel;
       }
     }
   } catch (error) {

@@ -88,6 +88,154 @@ test('readInstalledVersion supports json, asar and asarUnpacked layouts', async 
   }
 });
 
+test('an asarUnpacked client whose manifest stays packed is still detected', async () => {
+  // Loomy 2.0.2 ships resources/app.asar.unpacked/node_modules/** but keeps
+  // package.json inside app.asar. Reading only the unpacked copy raised ENOENT and
+  // the card said "not installed" for a fully installed client.
+  const root = await mkdtemp(join(tmpdir(), 'client-updates-packed-'));
+  try {
+    const app = join(root, 'packed-app');
+    await mkdir(join(app, 'resources', 'app.asar.unpacked', 'node_modules', 'dep'), {recursive: true});
+    await writeFile(join(app, 'resources', 'app.asar'), syntheticAsar({name: 'loomy', version: '2.0.2'}));
+
+    const detected = await readInstalledVersion({install: app, version: {type: 'asarUnpacked'}});
+    assert.equal(detected.installed, '2.0.2');
+    assert.equal(detected.error, undefined);
+
+    // The unpacked manifest still wins when the packer actually left one there.
+    await writeFile(join(app, 'resources', 'app.asar.unpacked', 'package.json'), JSON.stringify({version: '2.0.3'}));
+    const unpackedFirst = await readInstalledVersion({install: app, version: {type: 'asarUnpacked'}});
+    assert.equal(unpackedFirst.installed, '2.0.3');
+
+    // A client with neither manifest is still reported as not detected, with the
+    // archive error rather than a silent empty version.
+    const bare = join(root, 'bare-app');
+    await mkdir(join(bare, 'resources'), {recursive: true});
+    const absent = await readInstalledVersion({install: bare, version: {type: 'asarUnpacked'}});
+    assert.equal(absent.installed, '');
+    assert.match(absent.error, /ENOENT|not found/);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('a CLI-only install is reported as cli_only instead of "not installed"', async () => {
+  // OpenCode installed as CLI: resources/opencode-cli.exe with no app.asar shell.
+  // Reading app.asar raised ENOENT, so the row claimed the client was missing.
+  const root = await mkdtemp(join(tmpdir(), 'client-updates-cli-'));
+  try {
+    const app = join(root, 'cli-app');
+    await mkdir(join(app, 'resources'), {recursive: true});
+    // The exe branch shells out to PowerShell, so drive it through the declared
+    // fallback shape instead: no CLI binary, but a packed shell present.
+    await writeFile(join(app, 'resources', 'app.asar'), syntheticAsar({name: 'opencode', version: '2.6.1'}));
+    const viaFallback = await readInstalledVersion({
+      install: app,
+      version: {type: 'exe', file: 'resources/opencode-cli.exe', cliOnly: true, fallback: {type: 'asar'}}
+    });
+    assert.equal(viaFallback.installed, '2.6.1');
+    // Resolving through the packed shell means this is a desktop install, so the
+    // CLI-only marker must be absent (not merely false).
+    assert.ok(!viaFallback.cliOnly, 'a desktop shell must not be reported as CLI-only');
+
+    // Neither layout present: keep the primary (CLI) error, not the fallback's.
+    const bare = join(root, 'bare');
+    await mkdir(join(bare, 'resources'), {recursive: true});
+    const absent = await readInstalledVersion({
+      install: bare,
+      version: {type: 'exe', file: 'resources/opencode-cli.exe', cliOnly: true, fallback: {type: 'asar'}}
+    });
+    assert.equal(absent.installed, '');
+    assert.equal(absent.cliOnly, undefined);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('checkTarget turns a cliOnly detection into the cli_only status', async () => {
+  // The readInstalledVersion layer alone is not enough: checkTarget must refuse to
+  // compare a CLI version against a desktop release number, or the row would read
+  // "update available" for a working CLI install.
+  const root = await mkdtemp(join(tmpdir(), 'client-updates-cli-status-'));
+  try {
+    const app = join(root, 'cli-app');
+    await mkdir(join(app, 'resources'), {recursive: true});
+    await writeFile(join(app, 'resources', 'app.asar'), syntheticAsar({name: 'opencode', version: '1.4.4'}));
+    const result = await checkTarget({
+      id: 'opencode', name: 'OpenCode 桌面版', install: app,
+      // Force the CLI-only path without a real exe: the fallback resolves a version,
+      // so declare the CLI layout as already satisfied via a stub target.
+      version: {type: 'asar', cliOnly: true},
+      latest: {type: 'json', url: 'https://example.test/opencode', field: 'version'}
+    }, {enabled: true}, {
+      fetchImpl: async () => new Response(JSON.stringify({version: '2.6.1'}), {status: 200})
+    });
+    assert.equal(result.installed, '1.4.4');
+    assert.equal(result.cliOnly, true);
+    assert.equal(result.status, 'cli_only');
+    assert.equal(result.compare, 'unknown', 'a CLI version must not be compared to a desktop release');
+    assert.match(result.note, /命令行安装/);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('ahead and CLI-only notes come from the target instead of one shared sentence', async () => {
+  const base = {enabled: true};
+  // ahead: a target-specific note replaces the generic one.
+  const aheadTarget = {
+    id: 'loomy', name: 'Loomy', install: 'D:\\absent-loomy',
+    version: {type: 'json', file: 'resources/loomy-build.json', field: 'version'},
+    latest: {type: 'feed', url: 'https://example.test/latest.yml'},
+    aheadNote: '官方公开源仍停在 0.9.x；本机 2.x 属另一条发布线'
+  };
+  // Detect a version without touching a real install: point at a fixture.
+  const root = await mkdtemp(join(tmpdir(), 'client-updates-note-'));
+  try {
+    await mkdir(join(root, 'loomy', 'resources'), {recursive: true});
+    await writeFile(join(root, 'loomy', 'resources', 'loomy-build.json'), JSON.stringify({version: '2.0.2'}));
+    const result = await checkTarget({...aheadTarget, install: join(root, 'loomy')}, base, {
+      fetchImpl: async () => new Response('version: 0.9.39\nfiles:\n  - url: x.exe\n', {status: 200})
+    });
+    assert.equal(result.status, 'ahead');
+    assert.equal(result.compare, 'older');
+    assert.match(result.note, /另一条发布线/);
+    assert.doesNotMatch(result.note, /可能是官方撤回、灰度发布或源未同步/);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('a kernel-version comparison is labelled so "current" is not read as "product is current"', async () => {
+  // CodeBuddy compares genieVersion and Trae compares tronBuildVersion; the API has
+  // no product-version channel, so equal kernels cannot mean the product is current.
+  const root = await mkdtemp(join(tmpdir(), 'client-updates-kernel-'));
+  try {
+    const app = join(root, 'codebuddy');
+    await mkdir(join(app, 'resources', 'app'), {recursive: true});
+    await writeFile(join(app, 'resources', 'app', 'product.json'), JSON.stringify({version: '1.122.1', genieVersion: '5.0.0'}));
+    const result = await checkTarget({
+      id: 'codebuddy-cn', name: 'CodeBuddy 国内版', install: app,
+      version: {type: 'json', file: 'resources/app/product.json', field: 'version', apiField: 'genieVersion'},
+      latest: {type: 'genie', base: 'https://example.test', platform: 'ide-win32-x64-user'},
+      apiVersionLabel: 'genie 内核版本'
+    }, {enabled: true}, {fetchImpl: async () => new Response(null, {status: 204})});
+    assert.equal(result.status, 'current');
+    assert.equal(result.apiVersion, '5.0.0');
+    assert.equal(result.apiVersionLabel, 'genie 内核版本');
+
+    // Without the label the field stays absent, so other targets are unaffected.
+    const plain = await checkTarget({
+      id: 'plain', name: 'Plain', install: app,
+      version: {type: 'json', file: 'resources/app/product.json', field: 'version', apiField: 'genieVersion'},
+      latest: {type: 'genie', base: 'https://example.test', platform: 'ide-win32-x64-user'}
+    }, {enabled: true}, {fetchImpl: async () => new Response(null, {status: 204})});
+    assert.equal(plain.apiVersionLabel, undefined);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test('readInstalledVersion follows installFallbacks when a client moves its namespace', async () => {
   const root = await mkdtemp(join(tmpdir(), 'client-fallback-'));
   try {
