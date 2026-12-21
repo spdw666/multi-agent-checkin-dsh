@@ -35,6 +35,21 @@ const SAMPLE='SAMPLE-local-session-1234567890';
 const cookie=(o={})=>({name:'session',value:SAMPLE,domain:'.vidu.cn',path:'/',secure:true,httpOnly:true,sameSite:'lax',...o});
 const item=(o={})=>({platform:'vidu',origin:'https://www.vidu.cn',principal:null,cookies:[cookie()],identityEvidence:{kind:'pending-direct-verification'},...o});
 const clean=()=>need().validateVideoSessionImport(item());
+// 2026-12-21：vidu 的认证三件套只存在于 .service.vidu.cn，identity/credits 端点也在该域。
+// 导入时若 origin 只能是 www.vidu.cn，cookie 就会写成 www.vidu.cn 域 ——
+// 打 service 端点时 domain 不匹配、cookie header 为空、上游 401，重导永远失败。
+test('Vidu accepts service.vidu.cn as an import origin so its cookies reach the API host',()=>{
+  const a=need();
+  const imported=a.validateVideoSessionImport(item({origin:'https://service.vidu.cn',cookies:[cookie({domain:'.service.vidu.cn'})]}));
+  assert.equal(imported.origin,'https://service.vidu.cn');
+  // 用这个会话打真实端点必须能带上 cookie（此前这里是空串）。
+  const header=a.videoSessionCookieHeader(imported,'https://service.vidu.cn/iam/v1/users/me');
+  assert.ok(header && header.includes(SAMPLE),'a service.vidu.cn import must deliver cookies to the service host');
+  // 其余两条 origin 仍然有效，没有把白名单收窄。
+  for(const origin of ['https://www.vidu.cn','https://vidu.cn'])assert.ok(a.validateVideoSessionImport(item({origin})));
+  // 白名单外的域仍然拒绝。
+  for(const origin of ['https://evil.vidu.cn','https://service.vidu.com'])assert.throws(()=>a.validateVideoSessionImport(item({origin})));
+});
 const hash=v=>createHash('sha256').update(v).digest('hex');
 const crypt=async(mode,b,kind)=>{const prefix=Buffer.from('SAMPLE\0'+kind+'\0');if(mode==='protect')return Buffer.concat([prefix,Buffer.from(b).map(x=>x^0xa5)]);assert.ok(b.subarray(0,prefix.length).equals(prefix));return Buffer.from(b.subarray(prefix.length)).map(x=>x^0xa5);};
 const temp=async fn=>{const d=await mkdtemp(join(tmpdir(),'video-independent-'));try{return await fn(d);}finally{await rm(d,{recursive:true,force:true});}};

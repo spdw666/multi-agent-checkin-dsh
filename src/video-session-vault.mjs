@@ -9,7 +9,12 @@ export const VIDEO_SESSION_RULES=Object.freeze({
   jimeng:{origins:['https://jimeng.jianying.com'],domains:['jimeng.jianying.com','jianying.com']},
   kling:{origins:['https://klingai.kuaishou.com','https://app.klingai.com','https://klingai.com','https://www.klingai.com'],domains:['klingai.kuaishou.com','kuaishou.com','app.klingai.com','klingai.com','www.klingai.com']},
   xiaoyunque:{origins:['https://xyq.jianying.com','https://www.xiaoyunque.com'],domains:['xyq.jianying.com','jianying.com','www.xiaoyunque.com','xiaoyunque.com']},
-  vidu:{origins:['https://www.vidu.cn','https://vidu.cn'],domains:['vidu.cn','www.vidu.cn','service.vidu.cn']},
+  // 2026-12-21：vidu 的认证三件套（JWT/SSUID/Shunt）只存在于 `.service.vidu.cn` 域，
+  // 而 identity 与 credits 端点都在 service.vidu.cn 上。origins 原来只列了 www/vidu.cn，
+  // 于是导入脚本只能把 cookie 写到 www.vidu.cn —— 打 service 端点时 domain 不匹配、
+  // cookie header 为空、上游 401 `video_session_token_missing`，重导永远失败。
+  // service.vidu.cn 加进 origins 是安全的：domains 里本来就有它，targets 也只允许它。
+  vidu:{origins:['https://www.vidu.cn','https://vidu.cn','https://service.vidu.cn'],domains:['vidu.cn','www.vidu.cn','service.vidu.cn']},
   hailuo:{origins:['https://hailuoai.com','https://www.hailuoai.com','https://hailuoai.video','https://www.hailuoai.video'],domains:['hailuoai.com','www.hailuoai.com','hailuoai.video','www.hailuoai.video']},
   pixverse:{origins:['https://app.pixverse.ai'],domains:['pixverse.ai','app.pixverse.ai','app-api.pixverse.ai']},
   liblib:{origins:['https://www.liblib.art','https://liblib.art','https://www.liblib.tv','https://liblib.tv'],domains:['liblib.art','www.liblib.art','api2.liblib.art','liblib.tv','www.liblib.tv']}
