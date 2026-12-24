@@ -6,3 +6,4 @@ export * from './solo-remote.ts';
 export * from './catalog.ts';
 export * from './usage.ts';
 export * from './region.ts';
+export * from './agent-task.ts';

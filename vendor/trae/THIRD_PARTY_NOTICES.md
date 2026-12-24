@@ -16,3 +16,10 @@
 - `dsh-trae-api` 使用 **MIT** 宽松许可，与项目自身的 MIT 许可证兼容；`laojichao/trae-local-api` 未声明许可证（保留所有权利），本项目仅将其作为协议调研线索，未复制、修改或分发其代码。
 - MIT 许可要求保留上游版权声明。本项目**不重新打包或再分发**上述参考项目的源码，仅参考其架构思路与协议信息；`docs/` 中的分析文档亦为独立撰写。
 - 若后续引入新的与 Trae 接入相关的依赖或复用其他项目的代码，必须在引入时同步更新本文件，并遵守对应许可证的署名与声明要求。
+
+## 实际复用的第三方代码（2026-12-24 追加）
+
+| 来源 | 复用内容 | 许可证 |
+|---|---|---|
+| [magpie-community/plugins](https://github.com/magpie-community/plugins)（@magpie-community/opencode-trae-auth 0.2.93，packages/trae/agentv3.mjs） | agent-v3 `create_agent_task` 编解码整体移植到 `vendor/trae/agentv3.mjs`，`vendor/trae/agent-task.ts` 做网关适配；`imageOf`、`uploadImage` 的传输与图片形状识别为本工程修改 | MIT，Copyright (c) 2026 magpie-community contributors，见 `vendor/trae/LICENSE.magpie-community` |
+| [shuishuipingan/trae2api-hub](https://github.com/shuishuipingan/trae2api-hub) | agent-v3 线格式参考（由 magpie agentv3.mjs 转引） | MIT，Copyright (c) 2026 Trae2API-Hub contributors，见 `vendor/trae/LICENSE.trae2api-hub` |

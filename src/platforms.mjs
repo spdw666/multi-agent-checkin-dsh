@@ -17,7 +17,7 @@ import {workBuddyEdition} from './workbuddy-auth.mjs';
 import {workBuddyChannelError,workBuddyChannelSkipped,workBuddyTransportChannel} from './workbuddy-channel.mjs';
 import {applyRateLimitEvidence} from './provider-rate-limit.mjs';
 import {doubaoModels,doubaoChat,doubaoHealth,doubaoStatus,doubaoClaim,doubaoProvider} from './provider-doubao.mjs';
-import {TraeSoloUpstreamClient,TraeSoloBridge,TraeSoloRemoteCatalogClient,mergeTraeModelSources,TraeUsageClient,regionOfCredential} from '../vendor/trae-core.mjs';
+import {TraeSoloUpstreamClient,TraeSoloBridge,TraeSoloRemoteCatalogClient,mergeTraeModelSources,TraeUsageClient,regionOfCredential,traeAgentTaskChat,agentTaskModel} from '../vendor/trae-core.mjs';
 import {AppError,jsonFetch,dayIn,errorView} from './util.mjs';
 import {restoreLoomyDailyQuota} from './daily-quota-receipt.mjs';
 import {qwenWorkContext} from './qwenwork.mjs';
@@ -123,7 +123,19 @@ export class Platforms {
     const credential=()=>this.credentials.resolve(id);
     const solo=new TraeSoloUpstreamClient({credential,identity:async()=>(await credential()).identity});
     const remote=new TraeSoloRemoteCatalogClient({credential});
-    const wire=new Map();const bridge=new TraeSoloBridge(solo,{current:()=>[...wire].map(([id,m])=>({id,wireConfigName:m.configName,wireFunction:m.function,reasoningEfforts:m.reasoningEfforts}))},name=>wire.get(name));
+    const wire=new Map();
+    // Trae CN agent-task fallback (2026-12-21+): when llm_utils_chat answers 4011 for this
+    // account, ask the endpoint Trae's own app uses (see vendor/trae/agent-task.ts).
+    const agentTask=async(input,wireModel,signal)=>{
+      let c;try{c=await credential();}catch{return null;}
+      if(regionOfCredential(c)!=='cn')return null;
+      const ident=c.identity;
+      if(!ident?.deviceId||!ident?.machineId)return null;
+      try{
+        return await traeAgentTaskChat(input,{token:c.accessToken,uid:String(c.userId??''),deviceId:String(ident.deviceId),machineId:String(ident.machineId)},agentTaskModel(wireModel,id=>wire.has(id)),signal);
+      }catch{return null;}
+    };
+    const bridge=new TraeSoloBridge(solo,{current:()=>[...wire].map(([id,m])=>({id,wireConfigName:m.configName,wireFunction:m.function,reasoningEfforts:m.reasoningEfforts}))},name=>wire.get(name),agentTask);
     const usage=new TraeUsageClient({credential,deviceId:async()=>(await credential()).identity.deviceId});
     const stack={solo,remote,wire,bridge,usage};this.trae.set(id,stack);return stack;
   }

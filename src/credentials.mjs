@@ -229,13 +229,23 @@ export class CredentialManager {
         if(hash(JSON.stringify(current))!==snapshotFingerprint)return current;
         candidate.assertBinding();
         const {native}=candidate,edition=workBuddyEdition(account);
-        const next={...current,managedBy:'ai-credit-gateway',platform:'workbuddy',credentialVersion:1,accessToken:native.accessToken,token:undefined,
+        const next={...current,managedBy:'ai-credit-gateway',platform:'workbuddy',credentialVersion:1,credentialOwner:'desktop',renewable:false,accessToken:native.accessToken,token:undefined,
           refreshToken:typeof native.refreshToken==='string'?native.refreshToken:'',refreshExpiresAtMs:native.refreshToken?native.refreshExpiresAtMs:undefined,
           principal:current.principal??native.principal,uid:native.uid??native.principal,domain:native.domain??(edition==='ai'?'www.workbuddy.ai':'www.workbuddy.cn'),edition,
           expiresAtMs:candidate.expiry,enterpriseId:native.enterpriseId,profileRaw:native.profileRaw??current.profileRaw,updatedAt:new Date().toISOString(),nativeRecoveredAt:new Date().toISOString()};
         await atomicJson(file,next);
         await atomicJson(stateFile,{sourceFingerprint:fingerprint(next),status:'complete',completedAt:Date.now(),source:'same_principal_native_login'});
         return next;
+      }
+      // Desktop-derived WorkBuddy logins are READ-ONLY here. WorkBuddy rotates refresh tokens
+      // on use: refreshing a copy inherited from the desktop client revokes the client's own
+      // refresh token and signs the official app out (community: dsh-connect-workbuddy#451,
+      // dsh-workbuddy-bridge#59 "两个客户端抢刷同一个 refresh token"). A newer same-account
+      // native login was already adopted above; otherwise never call the refresh endpoint.
+      const desktopOwned=latest.credentialOwner==='desktop'||Boolean(latest.nativeRecoveredAt)||latest.renewable===false;
+      if(desktopOwned){
+        const e=new AppError('WorkBuddy 桌面端凭据为只读（网关不续期，避免与官方客户端互踢登录）；请在 WorkBuddy 客户端重新登录后重试',401,'wb_refresh_login_required');
+        e.loginRequired=true;e.desktopCredentialReadOnly=true;throw e;
       }
       if(!latest.refreshToken)return latest;
       let state;try{state=await readJson(stateFile);}catch(e){if(e.code!=='ENOENT')throw e;}

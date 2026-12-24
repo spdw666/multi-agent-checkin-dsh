@@ -2,6 +2,18 @@ import { randomUUID } from 'node:crypto'
 import { SseDecoder, decodeTraeEvent } from './sse.ts'
 import type { TraeCatalog } from './catalog.ts'
 import type { TraeChatResult, TraeUpstreamClient, TraeUpstreamErrorKind } from './upstream.ts'
+import type { TraeAgentTaskRunner } from './agent-task.ts'
+
+/** A refusal that means llm_utils_chat is turned away for this account (Trae code 4011, HTTP or in-stream). */
+function isTrae4011Refusal(result: TraeChatResult): boolean {
+  if (result.ok) return false
+  return /"code"\s*:\s*4011\b/.test(result.message)
+    || /\bcode 4011\b/.test(result.message)
+    || (result as { upstreamCode?: number }).upstreamCode === 4011
+}
+
+/** After Trae CN's agent task answers once, ask it first for an hour (same hold as the reference plugin). */
+const TRAE_AGENT_TASK_HOLD_MS = 60 * 60 * 1000
 
 interface OpenAIToolCallDelta {
   index: number
@@ -37,7 +49,7 @@ const TRAE_ERROR_HINTS: Readonly<Record<number, string>> = {
   1005: 'Trae requires a paid plan for this model; the current account\'s plan does not cover it',
   4001: 'Trae does not serve this model under the SOLO function the request used (config_name rejected)',
   4008: 'Trae quota is exhausted for the current account',
-  4011: 'Trae refused this model under the SOLO function the request used',
+  4011: 'Trae SOLO code 4011 (generic refusal; upstream wording does not prove rate limiting)',
 }
 
 /** `extra` is a JSON *string* on the wire; unwrap it to read `plan`. */
@@ -74,7 +86,31 @@ export function describeTraeFailure(failure: TraeFailure): string {
  * than retry. Other codes keep their existing client-rejection classification.
  */
 function classifyTraeFailure(failure: TraeFailure): { status: number; kind: TraeUpstreamErrorKind } {
-  return failure.code === 1005 || failure.code === 4008 ? { status: 402, kind: 'hard_credit' } : { status: 400, kind: 'client' }
+  if (failure.code === 1005 || failure.code === 4008) return { status: 402, kind: 'hard_credit' }
+  // 2026-12-19 correction: 4011's "exceeded the rate limit" text is a generic refusal,
+  // NOT proof of throttling. The same account answered normally in the Trae client, a
+  // minimal request through solo_work_remote succeeded, and sending this model through
+  // solo_work_lite / solo_agent_remote produced the identical 4011 + rate-limit text
+  // because those functions do not serve it. Heavy requests through the CORRECT
+  // function can still intermittently get 4011 before any visible answer and succeed
+  // on a later attempt. chatStream therefore retries 4011 a bounded number of times
+  // on the same request before this fallback classification applies. soft_rate is only
+  // the fail-safe after those retries are exhausted; it is not a claim that upstream
+  // actually rate-limited the account.
+  if (failure.code === 4011) return { status: 429, kind: 'soft_rate' }
+  return { status: 400, kind: 'client' }
+}
+
+/** Short same-request retries for pre-answer 4011 refusals on the correct SOLO function. */
+const TRAE_REFUSAL_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
+
+function waitForRetry(signal: AbortSignal, ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return }
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason) }
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /** Recognise an in-stream failure event, or return undefined for anything else. */
@@ -367,7 +403,7 @@ export async function bridgeTraeSoloStreamOrFail(response: Response, model: stri
  */
 async function openTraeAnswer(response: Response, signal?: AbortSignal): Promise<
   { ok: true; source: ReadableStream<Uint8Array> } |
-  { ok: false; status: number; kind: TraeUpstreamErrorKind; message: string; reasoningOnly?: boolean; discardedUsage?: Record<string, number> }
+  { ok: false; status: number; kind: TraeUpstreamErrorKind; message: string; reasoningOnly?: boolean; discardedUsage?: Record<string, number>; upstreamCode?: number }
 > {
   if (response.body === null) return { ok: false, status: 502, kind: 'server', message: 'Trae upstream returned no response body' }
   const reader = response.body.getReader(), decoder = new TextDecoder(), sse = new SseDecoder()
@@ -392,7 +428,7 @@ async function openTraeAnswer(response: Response, signal?: AbortSignal): Promise
       }
       for (const event of events) {
         const decoded = decodeTraeEvent(event), rejected = traeFailureOf(decoded)
-        if (rejected) { await release(); return { ok: false, ...classifyTraeFailure(rejected), message: describeTraeFailure(rejected) } }
+        if (rejected) { await release(); return { ok: false, ...classifyTraeFailure(rejected), ...rejected.code === undefined ? {} : { upstreamCode: rejected.code }, message: describeTraeFailure(rejected) } }
         if (decoded.type === 'delta') {
           reasoning ||= !!decoded.reasoning?.length
           // Any tool fragment prevents replay, even if it is later invalid.
@@ -437,7 +473,68 @@ export class TraeSoloBridge implements TraeUpstreamClient {
     private readonly upstream: TraeUpstreamClient,
     private readonly catalog?: Pick<TraeCatalog, 'current'>,
     private readonly wireResolver?: TraeWireResolver,
+    /** Trae CN agent-task fallback (create_agent_task) used when llm_utils_chat answers 4011. */
+    private readonly agentTask?: TraeAgentTaskRunner,
   ) {}
+  private taskHoldUntil = 0
+  private lastTaskFailure: TraeChatResult | undefined
+
+  /** Upstream busy / rate limit / stream drop on the agent task is worth another ask. */
+  private static isTransientTaskFailure(result: TraeChatResult): boolean {
+    if (result.ok) return false
+    return result.status === 0 || result.status === 408 || result.status === 425 || result.status === 429 || result.status >= 500
+  }
+
+  /**
+   * Ask the agent task, retrying transient failures with a short backoff. A success keeps
+   * the task first for the next hour. Returns undefined when the task cannot carry this
+   * request (or kept failing); `lastTaskFailure` then says why the task itself failed.
+   */
+  private async tryAgentTask(input: Record<string, unknown>, wireModel: string, signal?: AbortSignal): Promise<TraeChatResult | undefined> {
+    if (this.agentTask === undefined) return undefined
+    const delays = [0, 700, 1800]
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (signal?.aborted) return { ok: false, status: 499, kind: 'client', message: 'Trae request cancelled' }
+      if (delays[attempt] > 0) {
+        try {
+          if (signal) await waitForRetry(signal, delays[attempt])
+          else await new Promise(resolve => setTimeout(resolve, delays[attempt]))
+        } catch { return { ok: false, status: 499, kind: 'client', message: 'Trae request cancelled' } }
+      }
+      let result: TraeChatResult | null = null
+      try {
+        result = await this.agentTask(input, wireModel, signal)
+      } catch (error) {
+        if (signal?.aborted) return { ok: false, status: 499, kind: 'client', message: 'Trae request cancelled' }
+        this.lastTaskFailure = { ok: false, status: 502, kind: 'server', message: `Trae agent task threw: ${String((error as Error)?.message ?? error).slice(0, 300)}` }
+        if (attempt < delays.length - 1) continue
+        return undefined
+      }
+      if (result?.ok) {
+        this.taskHoldUntil = Date.now() + TRAE_AGENT_TASK_HOLD_MS
+        this.lastTaskFailure = undefined
+        return result
+      }
+      // null = the task cannot carry this request (images, empty, ...): not a task failure.
+      if (!result) { this.lastTaskFailure = undefined; return undefined }
+      this.lastTaskFailure = result
+      if (!TraeSoloBridge.isTransientTaskFailure(result) || attempt === delays.length - 1) return undefined
+    }
+    return undefined
+  }
+
+  /**
+   * When llm_utils_chat's answer is only "4011 access_rejected" and the agent task also
+   * failed, report the task's real (usually transient) failure instead of a misleading
+   * "authentication / invalid API key" error.
+   */
+  private taskFailureOr(fallback: TraeChatResult): TraeChatResult {
+    const t = this.lastTaskFailure
+    if (t && !t.ok && !fallback.ok && isTrae4011Refusal(fallback)) {
+      return { ...t, message: `${t.message}; llm_utils_chat: ${fallback.message}` }
+    }
+    return fallback
+  }
 
   async chatStream(bodyJson: string, signal?: AbortSignal): Promise<TraeChatResult> {
     // The model id doubles as the SSE chunk label; one model = one id, so the
@@ -446,8 +543,12 @@ export class TraeSoloBridge implements TraeUpstreamClient {
     // advertises the corresponding wire value.
     let model = 'glm-5.2'
     let prepared = bodyJson
+    let taskInput: Record<string, unknown> | undefined
+    let taskModel = model
+    this.lastTaskFailure = undefined
     try {
       const input = JSON.parse(bodyJson) as Record<string, unknown>
+      taskInput = input
       if (typeof input['model'] === 'string' && input['model'] !== '') model = input['model']
       // Resolve the display model id to the real llm_utils_chat config_name.
       // The Remote directory id may differ from the wire id (e.g. Seed-Code).
@@ -463,6 +564,7 @@ export class TraeSoloBridge implements TraeUpstreamClient {
       const fromResolver = this.wireResolver?.(model) ?? this.wireResolver?.(entry?.name ?? '')
       const target = fromCatalog ?? fromResolver
       const wireModel = target?.configName ?? model
+      taskModel = wireModel
       const wireFunction = target?.function ?? entry?.wireFunction
       if (wireModel !== input['model']) {
         input['model'] = wireModel
@@ -490,27 +592,89 @@ export class TraeSoloBridge implements TraeUpstreamClient {
     } catch {
       return { ok: false, status: 400, kind: 'client', message: 'invalid JSON request' }
     }
+    // A task that answered this account recently is asked first, so a refused
+    // llm_utils_chat is not hit again on every turn.
+    let triedTask = false
+    if (this.agentTask !== undefined && Date.now() < this.taskHoldUntil && taskInput !== undefined) {
+      triedTask = true
+      const task = await this.tryAgentTask(taskInput, taskModel, signal)
+      if (task) return task
+      // Only "cannot carry" clears the hold; a transient task failure keeps the task first next turn.
+      if (this.lastTaskFailure === undefined) this.taskHoldUntil = 0
+    }
     if (model !== 'deepseek-v4.1-flash') {
       const result = await this.upstream.chatStream(prepared, signal)
-      if (!result.ok) return result
-      return await bridgeTraeSoloStreamOrFail(result.response, model)
+      if (!result.ok) {
+        if (!triedTask && isTrae4011Refusal(result) && taskInput !== undefined) {
+          triedTask = true
+          const task = await this.tryAgentTask(taskInput, taskModel, signal)
+          if (task) return task
+        }
+        return this.taskFailureOr(result)
+      }
+      const bridged = await bridgeTraeSoloStreamOrFail(result.response, model)
+      if (!bridged.ok && !triedTask && isTrae4011Refusal(bridged) && taskInput !== undefined) {
+        triedTask = true
+        const task = await this.tryAgentTask(taskInput, taskModel, signal)
+        if (task) return task
+      }
+      return this.taskFailureOr(bridged)
     }
     const attemptSignal = signal ?? AbortSignal.timeout(120_000)
     let discardedUsage: Record<string, number> = {}
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    let refusalRetries = 0
+    let reasoningRetries = 0
+    let attempt = 0
+    let lastRetryReason = 'reasoning_only_stop'
+    const rememberDiscardedUsage = (usage: Record<string, number> | undefined) => {
+      if (usage === undefined) return
+      for (const [key, value] of Object.entries(usage)) {
+        if (typeof value === 'number' && Number.isFinite(value)) discardedUsage[key] = (discardedUsage[key] ?? 0) + value
+      }
+    }
+    for (;;) {
+      attempt++
       if (attemptSignal.aborted) return { ok: false, status: 499, kind: 'client', message: 'Trae request cancelled before retry' }
       const result = await this.upstream.chatStream(prepared, attemptSignal)
-      if (!result.ok) return result
+      if (!result.ok) {
+        // Trae CN's HTTP-level 4011 (e.g. 403 {"code":4011,"message":"access_rejected [U002]"})
+        // is the endpoint turning this account away: ask the agent task instead.
+        if (!triedTask && isTrae4011Refusal(result) && taskInput !== undefined) {
+          triedTask = true
+          const task = await this.tryAgentTask(taskInput, taskModel, attemptSignal)
+          if (task) return task
+        }
+        return this.taskFailureOr(result)
+      }
       const opened = await openTraeAnswer(result.response, attemptSignal)
       if (opened.ok) {
         const response = bridgeTraeSource(opened.source, model, discardedUsage, attempt)
         response.headers.set('x-ai-credit-trae-attempts', String(attempt))
-        if (attempt > 1) response.headers.set('x-ai-credit-trae-retry-reason', 'reasoning_only_stop')
+        if (attempt > 1) response.headers.set('x-ai-credit-trae-retry-reason', lastRetryReason)
         return { ok: true, response }
       }
-      if (!opened.reasoningOnly || attempt === 2) return { ...opened, message: opened.message + ' (attempts=' + attempt + ')' }
-      discardedUsage = opened.discardedUsage ?? {}
+      rememberDiscardedUsage(opened.discardedUsage)
+      if (opened.upstreamCode === 4011 && !triedTask && taskInput !== undefined) {
+        triedTask = true
+        const task = await this.tryAgentTask(taskInput, taskModel, attemptSignal)
+        if (task) return task
+        // The task itself already failed (after retries): surface its error, not the
+        // llm_utils_chat 4011 refusal that DSH renders as "invalid API key".
+        if (this.lastTaskFailure) return { ...this.lastTaskFailure, message: `${this.lastTaskFailure.message}; llm_utils_chat: Trae code 4011` }
+      }
+      // 4011 before any visible answer on the correct function is an intermittent
+      // refusal: the identical request has succeeded seconds later. Retry the same
+      // request a bounded number of times before surfacing soft_rate to the relay.
+      if (opened.upstreamCode === 4011 && refusalRetries < TRAE_REFUSAL_RETRY_DELAYS_MS.length) {
+        const delay = TRAE_REFUSAL_RETRY_DELAYS_MS[refusalRetries++]
+        lastRetryReason = 'solo_refusal_4011'
+        try { await waitForRetry(attemptSignal, delay) }
+        catch { return { ok: false, status: 499, kind: 'client', message: 'Trae request cancelled before retry' } }
+        continue
+      }
+      // Preserve the existing single replay for reasoning-only stops.
+      if (opened.reasoningOnly && reasoningRetries < 1) { reasoningRetries++; continue }
+      return { ...opened, message: opened.message + ' (attempts=' + attempt + ')' }
     }
-    return { ok: false, status: 502, kind: 'server', message: 'Trae empty answer retry exhausted' }
   }
 }
